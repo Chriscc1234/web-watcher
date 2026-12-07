@@ -42,10 +42,12 @@ _LIMIT_RES = (
 _TODAY_RE = re.compile(r"\b(?:listed|posted|added|new)\s+today\b|\bfrom\s+today\b|\btoday'?s\s+listings\b",
                        re.I)
 
+# No \b in front: Facebook's page text runs the price straight into the word
+# ("$4,500$5,500Listed 6 days ago in Bellingham, WA"), and "0L" is not a word boundary.
 _AGO_RE = re.compile(
-    r"\b(?:listed|posted|updated)\s+(?:about\s+|over\s+|almost\s+|around\s+)?"
+    r"(?<![A-Za-z])(?:listed|posted|updated)\s+(?:about\s+|over\s+|almost\s+|around\s+)?"
     r"(\d{1,4}|an?|one)\s+(minute|min|hour|hr|day|week|month|year)s?\s+ago\b", re.I)
-_JUST_RE = re.compile(r"\b(?:listed|posted)\s+(?:just\s+now|(?:a\s+)?moments?\s+ago|seconds\s+ago)\b"
+_JUST_RE = re.compile(r"(?<![A-Za-z])(?:listed|posted)\s+(?:just\s+now|(?:a\s+)?moments?\s+ago|seconds\s+ago)\b"
                       r"|^\s*just\s+listed\b", re.I)
 
 

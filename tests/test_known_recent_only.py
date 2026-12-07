@@ -129,3 +129,18 @@ def test_reasons_reach_the_phone_without_html_entities(monkeypatch, tmp_path):
     car.judge_reason = "Price &amp; location ok"
     sch._alert_new_listings(_watch(), NS(notifications=NS()), [car], "2026-12-06T21:00:00", tmp_path)
     assert "&amp;" not in sent[0] and "Price & location" in sent[0]
+
+
+def test_a_listing_time_glued_to_the_price_is_still_read():
+    """Facebook's page text has no space between the price and the time: on 2026-12-07 every
+    ad was logged as 'its page does not say when it was listed' and nothing was alerted."""
+    from datetime import datetime, timezone
+    from web_watcher import freshness as F
+    now = datetime(2026, 12, 7, 16, 0, tzinfo=timezone.utc)
+    age = lambda body: F.listing_age_minutes(details=body, now=now)
+    assert age("2010 Subaru Impreza 2.5i-S Hatchback AWD$4,500$5,500Listed 6 days ago in Bellingham, WASend") == 6 * 1440
+    assert age("2006 Infiniti m35x$200Listed 4 weeks ago in Everett, WA") == 4 * 10080
+    assert age("2009 Subaru outback$3,000Listed 12 minutes ago in Marysville, WA") == 12
+    assert age("1998 Acura rl$2,000Listed just now in Everett, WA") == 0
+    assert age("Chevy Collector Cars$50 In stockListed in Mt Vernon, WA Door pickup") is None
+    assert age("Never unlisted 3 days ago, always enlisted 2 hours ago") is None

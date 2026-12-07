@@ -1887,6 +1887,33 @@ def _place_tail(text: str) -> str:
     return words[-1]
 
 
+# The decision prompt (system spec + everything below) must stay well inside _AGENT_NUM_CTX:
+# past the window Ollama keeps only the last half and the action spec is the part that goes.
+# Measured on Facebook: median 8.2k tokens, max 16,001 of 16,384.
+_AGENT_PROMPT_BUDGET = 12_000
+_ctx_pressure_warned_at = 0.0
+
+
+def _est_tokens(text: str) -> int:
+    """A deliberately HIGH estimate (3 chars per token): URLs, ids and prices tokenize short."""
+    return len(text or "") // 3
+
+
+def _short_href(href: str, limit: int = 70) -> str:
+    """Where a link goes, without the tracking tail. The agent clicks by INDEX and never needs
+    the address; Facebook's run ~150 characters each ("?ref=search&referral_code=null&..."),
+    and sixty of those were most of a 16,000-token prompt."""
+    h = (href or "").strip()
+    if not h:
+        return ""
+    h = re.sub(r"^https?://(?:www\.)?", "", h)
+    path, _, query = h.partition("?")
+    path = path.split("#", 1)[0]
+    if query and len(query) <= 30:
+        path = f"{path}?{query}"
+    return path if len(path) <= limit else path[:limit - 1] + "~"
+
+
 def _elements_text(elements: list[dict]) -> str:
     lines = []
     last_group: str | None = None
@@ -1899,7 +1926,7 @@ def _elements_text(elements: list[dict]) -> str:
         tag   = e["tag"]
         etype = (e.get("type") or "").lower()
         label = e["label"] or "(no label)"
-        href  = f"  → {e['href']}" if e["href"] else ""
+        href  = f"  → {_short_href(e['href'])}" if e["href"] else ""
         focused = "  [FOCUSED]" if e.get("focused") else ""
 
         if etype in ("checkbox", "radio"):
@@ -2054,18 +2081,45 @@ def _query_llm(
     else:
         text_field_hint = ""
 
+    # FIT THE WINDOW. Trim the least useful parts first: links below the fold (reaching them
+    # takes a scroll anyway), then the oldest history, then the tried-controls ledger.
+    _ledger = _tried_ledger(history, prior_controls, page_kind(page.url))
+    _shown = elements
+
+    def _size(els, hist, ledger) -> int:
+        return _est_tokens(_SYSTEM + instruction + vision_section + page_snippet
+                           + _elements_text(els) + scratchpad_section + ledger + hist
+                           + text_field_hint) + 150
+
+    if _size(_shown, history_text, _ledger) > _AGENT_PROMPT_BUDGET:
+        _before = _size(_shown, history_text, _ledger)
+        _on = [e for e in elements if e.get("inViewport")]
+        _off = [e for e in elements if not e.get("inViewport")]
+        for _keep in (20, 8, 0):
+            _shown = _on + _off[:_keep]
+            if _size(_shown, history_text, _ledger) <= _AGENT_PROMPT_BUDGET:
+                break
+        if _size(_shown, history_text, _ledger) > _AGENT_PROMPT_BUDGET:
+            history_text = "\n".join(history_text.splitlines()[-24:]) + "\n"
+            _ledger = _ledger[-3000:]
+        if _size(_shown, history_text, _ledger) > _AGENT_PROMPT_BUDGET:
+            _shown = _on[:30]
+        log.info("Agent prompt trimmed to fit the window: ~%d -> ~%d tokens (%d of %d elements "
+                 "shown)", _before, _size(_shown, history_text, _ledger), len(_shown),
+                 len(elements))
+
     user_msg = (
         f"Goal: {instruction}\n\n"
         f"Current page: {page.title() or '(no title)'}\n"
         f"URL: {page.url}\n\n"
         + vision_section
         + f"{page_text_label}\n{page_snippet}\n\n"
-        f"Interactive elements:\n{_elements_text(elements)}\n\n"
+        f"Interactive elements:\n{_elements_text(_shown)}\n\n"
         + scratchpad_section
         # WHAT-I-ALREADY-TRIED comes BEFORE the step log: it covers the whole run (and, via the
         # persisted site tree, earlier runs too), and it is the block that stops the agent
         # re-clicking a control it has already proved does nothing.
-        + _tried_ledger(history, prior_controls, page_kind(page.url))
+        + _ledger
         + (f"Previous actions:\n{history_text}" if history_text else "No previous actions yet.")
         + text_field_hint
         + "\n\nWhat is your next action?"
@@ -2092,7 +2146,19 @@ def _query_llm(
         r = client.post(f"{OLLAMA_URL}/api/chat", json=payload)
         r.raise_for_status()
 
-    raw = r.json()["message"]["content"]
+    _reply = r.json()
+    raw = _reply["message"]["content"]
+    # Say so in OUR log if a prompt still gets close to the window (Ollama says nothing).
+    try:
+        global _ctx_pressure_warned_at
+        _fed = int(_reply.get("prompt_eval_count") or 0)
+        if _fed > 0.88 * _AGENT_NUM_CTX and time.monotonic() - _ctx_pressure_warned_at > 600:
+            _ctx_pressure_warned_at = time.monotonic()
+            log.warning("Agent prompt was %d tokens against a %d-token window - past the window "
+                        "Ollama silently keeps only the last half. Lower _AGENT_PROMPT_BUDGET.",
+                        _fed, _AGENT_NUM_CTX)
+    except Exception:
+        pass
     # Defensive parse: format=json should give clean JSON, but if a model wraps it
     # in prose or code fences, extract the outermost {...} object.
     try:

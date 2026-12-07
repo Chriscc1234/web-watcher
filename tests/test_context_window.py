@@ -104,3 +104,24 @@ def test_an_offer_or_a_how_to_is_not_a_promise():
         assert S._promises_action(reply, S._COMMIT_RE), reply
     assert S._promises_action("Sure thing! I'm setting up that watch on Craigslist now.",
                               S._CLAIMS_SETUP_NOW_RE)
+
+
+def test_the_agents_own_prompt_is_budgeted_below_the_window():
+    """Found in Ollama's log by the local-AI session: agent prompts on Facebook reached
+    16,001 tokens of a 16,384 window - one step more and only the last half would be kept.
+    Every link carried its full address; Facebook's are ~150 characters of tracking each."""
+    from web_watcher import agent
+    assert agent._AGENT_PROMPT_BUDGET < agent._AGENT_NUM_CTX * 0.8
+    fb = ("https://www.facebook.com/marketplace/item/1046492681300682/?ref=search&referral_code"
+          "=null&referral_story_type=post&tracking=browse_serp%3A7f2c1c2e-6f7b-4b1e-9a0d")
+    assert agent._short_href(fb) == "facebook.com/marketplace/item/1046492681300682/"
+    assert agent._short_href("https://skagit.craigslist.org/search/boo?query=macgregor") == \
+        "skagit.craigslist.org/search/boo?query=macgregor"          # a short query is kept
+    assert agent._short_href("") == ""
+
+    links = [{"index": i, "tag": "a", "type": "", "label": f"2009 Honda Civic number {i}, $4,500",
+              "href": fb, "inViewport": i < 12, "value": "", "focused": False} for i in range(60)]
+    text = agent._elements_text(links)
+    assert "referral_code" not in text
+    assert agent._est_tokens(text) < 3_500               # sixty links used to be ~9,000 tokens
+    assert "[59] LINK" in text                           # indexes are untouched

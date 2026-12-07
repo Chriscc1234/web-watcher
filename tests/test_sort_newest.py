@@ -133,3 +133,21 @@ def test_a_page_carrying_someone_elses_filter_is_not_refreshed_in_place():
     # craigslist spells it with an underscore; a matching cap is still this watch's own page.
     cl = "https://skagit.craigslist.org/search/cta?max_price=10000&query=cars"
     assert sch._showing_our_results(NS(url=cl), req, "https://skagit.craigslist.org/search/cta") is True
+
+
+def test_facebooks_price_boxes_are_called_range():
+    """'Minimum Range' and 'Maximum Range' (the labels in the agent's own control map). The
+    v0.222 guard looked for "min"/"max" as whole words and let 50 into 'Minimum Range' again."""
+    from web_watcher.agent import (_invented_filter_value as bad, _goal_price_for_box as ours,
+                                   _is_bare_location)
+    goal = ("Find vehicles priced under $10,000 within 50 miles of Burlington, WA, listed "
+            "within the last 60 minutes, sorted by date listed, newest first")
+    assert bad("Minimum Range", "50", goal) and bad("Maximum Range", "50", goal)
+    assert bad("Maximum Range", "10000", goal) == ""
+    # The watch's own cap is a price in a price box, not a zip code in a keyword box.
+    assert _is_bare_location("10000") and ours("Maximum Range", "10000", goal)
+    assert not ours("Search Marketplace", "10000", goal)       # still a place there
+    assert not ours("Maximum Range", "98233", goal)            # not a price the goal states
+    # A distance or year box that shares a word with a price box is judged as what it is.
+    assert bad("Maximum distance", "50", goal) == ""
+    assert bad("Year from", "2005", "trucks from 2005 or newer") == ""

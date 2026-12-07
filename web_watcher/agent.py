@@ -657,6 +657,7 @@ def run_agent(
         # location control or nowhere.
         if (action.action == "type" and action.text
                 and not label_is_location_box(action.element_label or "")
+                and not _goal_price_for_box(action.element_label or "", action.text, instruction)
                 and _is_bare_location(action.text)):
             log.info("Agent tried to search for the LOCATION %r in a keyword box — rejecting",
                      action.text)
@@ -2517,7 +2518,7 @@ def _url_path(url: str) -> str:
 
 # Filter controls whose value must come from the GOAL, never from the model. Matched on the
 # control's own visible label, which is what a person reads to know what a box is for.
-_PRICE_FIELD_RE = re.compile(r"\b(min|max|price|budget|\$|cost|from|to)\b", re.I)
+_PRICE_FIELD_RE = re.compile(r"\b(min|max|minimum|maximum|price|budget|\$|cost|from|to)\b", re.I)
 _YEAR_FIELD_RE  = re.compile(r"\b(year|model\s*year|from\s*year|to\s*year)\b", re.I)
 _MILES_FIELD_RE = re.compile(r"\b(mile|miles|mileage|odometer|distance|radius)\b", re.I)
 
@@ -2560,6 +2561,28 @@ def _goal_price_numbers(instruction: str) -> set:
             n *= 1000
         found.add(int(round(n)))
     return found
+
+
+def _is_price_box(label: str) -> bool:
+    """A box for money: labelled like a price, and not like a distance or a year."""
+    lab = label or ""
+    return bool(_PRICE_FIELD_RE.search(lab)) and not _MILES_FIELD_RE.search(lab) \
+        and not _YEAR_FIELD_RE.search(lab)
+
+
+def _goal_price_for_box(label: str, text: str, instruction: str) -> bool:
+    """Is this one of the goal's own prices being typed into a price box?
+
+    "10000" has the shape of a zip code, and the guard against typing a PLACE into a keyword
+    box turned it away from Facebook's "Maximum Range" 387 times - so the one price filter the
+    watch did ask for could never be set."""
+    if not _is_price_box(label):
+        return False
+    value = (text or "").strip().replace(",", "").replace("$", "")
+    try:
+        return int(round(float(value))) in _goal_price_numbers(instruction)
+    except Exception:
+        return False
 
 
 def _is_bare_location(text: str) -> bool:
@@ -2611,8 +2634,7 @@ def _invented_filter_value(label: str, text: str, instruction: str) -> str:
     # Watched on Facebook, 2026-12-07: the goal said "under $10,000 within 50 miles" and the
     # agent typed 50 into the maximum-price box (and into the minimum on other checks). The
     # search became "cars up to $50" and a whole check was spent reading toy cars.
-    if _PRICE_FIELD_RE.search(lab) and not _MILES_FIELD_RE.search(lab) \
-            and not _YEAR_FIELD_RE.search(lab):
+    if _is_price_box(lab):
         _prices = _goal_price_numbers(instruction)
         try:
             _typed = int(round(float(value)))
@@ -2623,6 +2645,8 @@ def _invented_filter_value(label: str, text: str, instruction: str) -> str:
     for kind, rx, human in (("price", _PRICE_FIELD_RE, "a price limit"),
                             ("year",  _YEAR_FIELD_RE,  "a year limit"),
                             ("miles", _MILES_FIELD_RE, "a mileage or distance limit")):
+        if kind == "price" and not _is_price_box(lab):
+            continue
         if rx.search(lab) and not _goal_states_a_number(instruction, kind):
             return human
     return ""

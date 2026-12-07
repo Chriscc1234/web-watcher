@@ -243,3 +243,96 @@ def test_the_fallback_types_the_healed_keyword_too(monkeypatch):
     assert "query=cars&" in healed and "distance=50" in healed and "sort=date_listed" in healed
     fine = "https://www.facebook.com/marketplace/search?query=macgregor+sailboat"
     assert navigate.heal_url_terms(fine, "MacGregor sailboats") == fine
+
+
+# ── distance and age are measured, not guessed ──────────────────────────────────────────
+
+def _burlington_watch():
+    from types import SimpleNamespace as NS
+    return NS(name="Burlington Vehicles Under $10k", id="w1", continuous_max_alerts=8,
+              instruction=("Find vehicles priced under $10,000 within 50 miles of Burlington, WA, "
+                           "listed within the last 60 minutes, sorted by date listed, newest first"),
+              judgment_prompt="", notify=NS(telegram=True, email=False), owner="222",
+              shared_with=[], urls=["https://www.facebook.com/marketplace/search?query=cars"])
+
+
+def _car(key, title, details=""):
+    import web_watcher.scheduler as sch
+    l = sch.Listing(key=key, url=f"https://x/{key}", title=title, price="")
+    l.details = details
+    l.rating = 4
+    return l
+
+
+def test_distance_and_age_are_measured():
+    import web_watcher.scheduler as sch
+    w = _burlington_watch()
+    near = sch._measured_facts(w, _car("a", "1994 Subaru sambar Anacortes, WA",
+                                       "Listed 20 minutes ago in Anacortes, WA"))
+    assert near["miles"] < 25 and not near["too_far"] and near["age"] == 20 and not near["too_old"]
+    assert any("WITHIN the limit" in line for line in near["lines"])
+    far = sch._measured_facts(w, _car("b", "2005 Mazda mazda6 s Sport Sedan 4D Seattle, WA",
+                                      "Listed 3 hours ago in Seattle, WA"))
+    assert far["too_far"] and far["too_old"]
+    fresh = sch._measured_facts(w, _car("c", "Just listed $1,600 2007 Acura tl Marysville, WA"))
+    assert fresh["age"] == 0 and not fresh["too_old"]
+    unknown = sch._measured_facts(w, _car("d", "2009 Kia sorento LX", "Clean title"))
+    assert unknown["miles"] is None and unknown["age"] is None
+    assert not unknown["too_far"] and not unknown["too_old"]      # unknown is never a rejection
+    assert any("NOT a reason to reject" in line for line in unknown["lines"])
+
+
+def test_a_rejection_that_contradicts_a_measurement_is_overruled(monkeypatch, tmp_path):
+    """The model called Anacortes 'over 50 miles from Burlington' (it is ~17) and refused a
+    'Just listed' car because its listing time was 'not confirmed'."""
+    import web_watcher.scheduler as sch
+    from types import SimpleNamespace as NS
+    said = {}
+    monkeypatch.setattr("web_watcher.llm.chat_smart", lambda msgs, **k: said.update(
+        prompt=msgs[1]["content"], system=msgs[0]["content"]) or {"text": said["answer"]})
+    monkeypatch.setattr(sch, "record_observation", lambda *a, **k: None)
+    monkeypatch.setattr("web_watcher.inspect.resolve_inspect_model", lambda cfg: "m")
+    w = _burlington_watch()
+
+    said["answer"] = '{"match": false, "deal_quality": 1, "scam_risk": "low", "reason": "vehicle located in Anacortes, WA (over 50 miles from Burlington, WA)"}'
+    ok, line = sch._boundary_vet(w, _car("a", "1994 Subaru sambar Anacortes, WA",
+                                         "Listed 20 minutes ago in Anacortes, WA"), NS(), tmp_path, "ts")
+    assert ok is True and "distance and age limits" in line
+    assert "DISTANCE (measured)" in said["prompt"] and "WITHIN the limit" in said["prompt"]
+    assert "Never estimate how far a town is" in said["system"]
+
+    said["answer"] = '{"match": false, "deal_quality": 3, "scam_risk": "low", "reason": "Listing time not confirmed within 60 min"}'
+    assert sch._boundary_vet(w, _car("c", "Just listed $1,600 2007 Acura tl Marysville, WA"),
+                             NS(), tmp_path, "ts")[0] is True
+
+    # A real reason still stands, and so does a scam call.
+    said["answer"] = '{"match": false, "deal_quality": 1, "scam_risk": "low", "reason": "Not a vehicle - a set of wheels"}'
+    assert sch._boundary_vet(w, _car("e", "OEM wheels set of 4 Anacortes, WA"), NS(), tmp_path, "ts")[0] is False
+    said["answer"] = '{"match": false, "deal_quality": 1, "scam_risk": "high", "reason": "listed far below market, wire payment"}'
+    assert sch._boundary_vet(w, _car("f", "2015 Honda accord Everett, WA"), NS(), tmp_path, "ts")[0] is False
+
+
+def test_too_far_never_reaches_the_phone_and_the_roundup_counts_what_was_sent(monkeypatch, tmp_path):
+    import web_watcher.scheduler as sch
+    from types import SimpleNamespace as NS
+    w = _burlington_watch()
+    w.continuous_max_alerts = 2
+    cars = [_car("far", "2005 Mazda mazda6 s Seattle, WA"),               # 58 miles: never sent
+            _car("no1", "2015 Honda accord Everett, WA"),                  # vet says no
+            _car("ok1", "Just listed 1998 Acura rl Everett, WA"),
+            _car("ok2", "Just listed 2009 Chevrolet malibu Oak Harbor, WA"),
+            _car("x1", "Just listed 2010 Ford focus Mount Vernon, WA"),    # beyond the cap of 2
+            _car("x2", "Just listed 2011 Kia soul Stanwood, WA")]
+    sent, vetted = [], []
+    monkeypatch.setattr(sch, "send_notifications",
+                        lambda payload, *a, **k: sent.append(payload.result.summary))
+    monkeypatch.setattr(sch, "save_seen_listing", lambda *a, **k: None)
+    monkeypatch.setattr("web_watcher.storage.mark_alerted", lambda *a, **k: None)
+    monkeypatch.setattr(sch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sch, "_boundary_vet", lambda watch, l, cfg, db, ts: vetted.append(l.key) or (
+        (False, "not a match") if l.key == "no1" else (True, "deal 3/5, scam risk low")))
+    n = sch._alert_new_listings(w, NS(notifications=NS()), cars, "2026-12-06T20:00:00", tmp_path)
+    assert n == 2
+    assert "far" not in vetted                      # measured too far: no model call at all
+    assert vetted == ["no1", "ok1", "ok2"]          # kept going past the rejection to fill the cap
+    assert len(sent) == 3 and "+2 more new listings this sweep (showing the first 2)." in sent[-1]

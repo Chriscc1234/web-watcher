@@ -2929,6 +2929,76 @@ def _vet_verdict_usable(text: str) -> bool:
         return False
 
 
+_DISTANCE_GRACE = 1.10          # same spirit as the price grace band: edges come through
+_GEO_OR_AGE_REASON_RE = re.compile(
+    r"\b(?:miles?|radius|distance|far|outside|location|located|area|region|"
+    r"listing\s+(?:time|age|date)|listed|posted|minutes?|hours?|days?|weeks?|months?|"
+    r"old|recent|time\s+(?:not|un))\b", re.I)
+
+
+def _watch_radius_miles(watch):
+    """The radius the watch's own words or URLs ask for, or None."""
+    try:
+        m = re.search(r"\bwithin\s+(?:a\s+)?(\d{1,3})[\s-]*(?:mi\b|miles?\b)",
+                      f"{getattr(watch, 'instruction', '') or ''} "
+                      f"{getattr(watch, 'judgment_prompt', '') or ''}", re.I)
+        if m:
+            return int(m.group(1))
+        from web_watcher.cl_geo import url_radius
+        for u in (getattr(watch, "urls", None) or []):
+            r = url_radius(u)
+            if r:
+                return int(r)
+    except Exception:
+        pass
+    return None
+
+
+def _measured_facts(watch, l) -> dict:
+    """What can be MEASURED about a listing against its watch: how far it is, how old it is.
+
+    {"miles", "radius", "too_far", "age", "max_age", "too_old", "lines"} - "lines" is the text
+    handed to the vetting model. Anything that cannot be measured is None, and None is never
+    a reason to reject."""
+    from web_watcher import cl_geo, freshness
+    out = {"miles": None, "radius": _watch_radius_miles(watch), "too_far": False,
+           "age": None, "max_age": None, "too_old": False, "lines": []}
+    words = f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}"
+    try:
+        anchor = cl_geo.place_from_text(getattr(watch, "instruction", "") or "") \
+            or cl_geo.place_from_text(getattr(watch, "name", "") or "")
+        where = cl_geo.city_state_latlon(f"{getattr(l, 'location', '') or ''} {l.title or ''}") \
+            or cl_geo.city_state_latlon((getattr(l, "details", "") or "")[:600])
+        if anchor and where:
+            out["miles"] = round(cl_geo.miles_between(anchor, where))
+            if out["radius"]:
+                out["too_far"] = out["miles"] > out["radius"] * _DISTANCE_GRACE
+                out["lines"].append(
+                    f"DISTANCE (measured): {out['miles']} miles from the search location; the "
+                    f"limit is {out['radius']} miles - "
+                    + ("OUTSIDE the limit" if out["too_far"] else "WITHIN the limit"))
+            else:
+                out["lines"].append(f"DISTANCE (measured): {out['miles']} miles from the search location")
+    except Exception as exc:
+        log.debug("could not measure distance for %s: %s", getattr(l, "key", ""), exc)
+    try:
+        out["max_age"] = freshness.max_age_minutes(words)
+        out["age"] = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
+                                                   getattr(l, "details", "") or "", l.title or "")
+        if out["max_age"] is not None:
+            if out["age"] is None:
+                out["lines"].append("LISTED: the page does not say when - that is NOT a reason to reject")
+            else:
+                out["too_old"] = out["age"] > out["max_age"]
+                out["lines"].append(
+                    f"LISTED (measured): {freshness.describe(out['age'])} ago; the limit is "
+                    f"{freshness.describe(out['max_age'])} - "
+                    + ("OVER the limit" if out["too_old"] else "WITHIN the limit"))
+    except Exception as exc:
+        log.debug("could not measure age for %s: %s", getattr(l, "key", ""), exc)
+    return out
+
+
 def _boundary_vet(watch, l, cfg, db_path, run_ts):
     """ONE full vet per alert, LOCAL FIRST — the user's design: "can we not offload it onto
     the local model and escalate when the local model needs help? 15sec really doesn't make
@@ -2947,8 +3017,10 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
         from web_watcher.monitor import split_seller_details
         body, seller = split_seller_details((getattr(l, "details", "") or "").strip())
         body = body[:1500]
+        facts = _measured_facts(watch, l)
         content = (f"WATCH CRITERIA: {criteria}\n\nLISTING\nTITLE: {l.title}\n"
                    f"PRICE: {l.price or '(none shown)'}\n"
+                   + "".join(f"{line}\n" for line in facts["lines"])
                    + (f"SELLER: {seller}\n" if seller else "")
                    + (f"AD BODY: {body}" if body else "(the ad body has not been read)"))
         sys_p = (
@@ -2963,7 +3035,10 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
             "many ratings) lowers scam risk; a brand-new account paired with a "
             "below-market price raises it. Some sites (craigslist) show no seller info "
             "at all — absence is normal there, never a red flag. Judge the kind of thing "
-            "the listing plainly is; never answer with uncertainty words — commit.")
+            "the listing plainly is; never answer with uncertainty words — commit. "
+            "DISTANCE and LISTING AGE are not yours to judge: they have been measured, and any "
+            "DISTANCE / LISTED line above is the answer. Never estimate how far a town is, "
+            "and never reject because a distance or a listing time is unstated or unconfirmed.")
         out = llm.chat_smart(
             [{"role": "system", "content": sys_p}, {"role": "user", "content": content}],
             role="alert_verify", local_model=resolve_inspect_model(cfg), cfg=cfg,
@@ -2979,6 +3054,18 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
         scam = str(d.get("scam_risk") or "?").lower()
         line = f"deal {deal}/5, scam risk {scam} — {str(d.get('reason', ''))[:110]}"
         ok = bool(d.get("match")) and scam != "high" and (deal or 3) >= 2
+        # A rejection that is ABOUT distance or listing age is overruled when measurement says
+        # otherwise (or cannot say): the model called Anacortes "over 50 miles from
+        # Burlington" (17) and refused "Just listed" cars for an "unconfirmed" listing time.
+        reason = str(d.get("reason", ""))
+        if (not ok and scam != "high" and not facts["too_far"] and not facts["too_old"]
+                and _GEO_OR_AGE_REASON_RE.search(reason)
+                and not re.search(r"\b(?:not\s+a|isn'?t\s+a|wrong\s+(?:item|kind|type)|parts?|"
+                                  r"accessor|price|\$)", reason, re.I)):
+            log.info("   vet said %r, but distance/age were measured as fine (%s) - keeping it",
+                     reason[:70], "; ".join(facts["lines"]) or "nothing measurable")
+            ok = True
+            line = f"deal {max(deal, 3)}/5, scam risk {scam} — meets the watch's distance and age limits"
         try:
             record_observation(watch.id or watch.name, watch.name, l.key, run_ts,
                                matched=ok,
@@ -3040,8 +3127,11 @@ def _alert_new_listings(
     # Best-rated finds first, so the per-sweep cap never truncates a 5-star deal in favor
     # of a barely-passing 3. Stable sort keeps discovery order within a rating tier.
     listings = sorted(listings, key=lambda l: getattr(l, "rating", 0) or 0, reverse=True)
-    head  = listings[:cap]
-    extra = listings[cap:]
+    # Every candidate gets its turn until `cap` alerts have actually GONE OUT. It used to stop
+    # after looking at the first `cap` candidates, sent or not - so when seven of eight were
+    # rejected the person got one alert and "+4 more (showing the first 8)".
+    head  = list(listings)
+    extra = []
     sent  = 0
 
     _stars = lambda r: ("★" * r + "☆" * (5 - r)) if r else ""
@@ -3061,6 +3151,23 @@ def _alert_new_listings(
         if stop_event is not None and stop_event.is_set():
             _hold_for_restart(watch, head[_i:] + extra, run_ts, db_path)
             return sent
+        if sent >= cap:
+            extra = head[_i:]
+            break
+        try:
+            _m = _measured_facts(watch, l)
+        except Exception:
+            _m = {"too_far": False}
+        if _m.get("too_far"):
+            log.info("Not alerting %r - %s miles away, beyond this watch's %s-mile radius",
+                     (l.title or "")[:60], _m.get("miles"), _m.get("radius"))
+            _mark_seen(l)
+            try:
+                from web_watcher.storage import mark_alerted as _retire_far
+                _retire_far(watch.id or watch.name, l.key, db_path=db_path)
+            except Exception:
+                pass
+            continue
         if _max_age is not None:
             _age = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
                                                  getattr(l, "details", "") or "", l.title or "")
@@ -3127,7 +3234,7 @@ def _alert_new_listings(
     if extra:
         _x = len(extra)
         summary = (f"+{_x} more new listing{'s' if _x != 1 else ''} this sweep "
-                   f"(showing the first {len(head)}).")
+                   f"(showing the first {sent}).")
         result = ReasoningResult(found=True, summary=summary, confidence="medium", link=watch.urls[0])
         payload = NotificationPayload(watch_name=watch.name, result=result, timestamp=ts)
         # This is a ROUNDUP, not a listing: its link is the watch's own search page. The

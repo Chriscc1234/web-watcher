@@ -126,6 +126,18 @@ CONTROL_HINTS: dict[str, dict] = {
             "confirm": "Apply",
             "radius":  '[role=dialog] label[role=combobox]',
         },
+        # Sort. Not guessed: these are the labels in the control map the agent built by doing
+        # (read from the live app 7 Dec 2026). "Sort by" opened a menu 412 times - "Suggested" |
+        # "Distance: Nearest first" | "Date listed: Newest first" | "Price: Lowest first" - and
+        # "Date listed: Newest first" led 298 times to a URL carrying the mark below. Once a
+        # sort is chosen the opener reads "Sort by: <choice>", hence the prefix matches.
+        "sort_newest": {
+            "open":     ('[role=button][aria-label^="Sort by" i]',
+                         '[role=button]:has-text("Sort by")',
+                         'text=/^\\s*Sort by/i'),
+            "option":   "Date listed: Newest first",
+            "url_mark": "sortBy=creation_time_descend",
+        },
     },
 }
 
@@ -336,6 +348,69 @@ def _human_click(page, loc, timeout: int = 5_000) -> bool:
     see humanize.py's module docstring for the craigslist lesson). Falls back to loc.click()
     if the element has no stable box. Returns True if a click was delivered."""
     return humanize.click(page, loc, timeout)
+
+
+def wants_newest_first(req) -> bool:
+    """Did the watch ask for newest-first? (sort=date on craigslist, sort=date_listed, ...)"""
+    s = (getattr(req, "sort", "") or "").lower()
+    return any(k in s for k in ("date", "new", "recent", "creation"))
+
+
+def sort_newest_first(page, hint: dict | None = None) -> bool:
+    """Choose the site's own "newest first" sort, the way a person does: open "Sort by", click
+    the option. True when the page's address shows the sort took (or already had it).
+
+    A user asked his Facebook watch for "sort by date listed: newest first" and for listings
+    under an hour old. Nothing chose the sort: it happened only when the browsing agent thought
+    to, about one check in two, and the other checks read Facebook's default "Suggested" order,
+    where the ads are weeks old. Never raises; a miss leaves the page as it was."""
+    try:
+        if hint is None:
+            hint = hints_for(getattr(page, "url", "") or "")
+        spec = (hint or {}).get("sort_newest") or {}
+        mark = spec.get("url_mark") or ""
+        if not spec.get("option") or not mark:
+            return False
+        if mark in (page.url or ""):
+            return True
+
+        def _shown(loc) -> bool:
+            try:
+                return loc.count() > 0 and loc.is_visible()
+            except Exception:
+                return False
+
+        option = page.get_by_text(spec["option"], exact=True).first
+        if not _shown(option):
+            opener = None
+            for sel in spec.get("open") or ():
+                cand = page.locator(sel).first
+                if _shown(cand):
+                    opener = cand
+                    break
+            if opener is None:
+                log.info("Human sort: no 'Sort by' control on this page - leaving the order alone")
+                return False
+            if not _human_click(page, opener, 4000):
+                return False
+            time.sleep(random.uniform(0.5, 1.3))
+            option = page.get_by_text(spec["option"], exact=True).first
+            if not _shown(option):
+                log.info("Human sort: the menu did not offer %r", spec["option"])
+                return False
+        if not _human_click(page, option, 4000):
+            return False
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if mark in (page.url or ""):
+                log.info("Human sort: picked %r", spec["option"])
+                return True
+            time.sleep(0.25)
+        log.info("Human sort: clicked %r but the page's address did not change", spec["option"])
+        return False
+    except Exception as exc:
+        log.debug("human sort failed: %s", exc)
+        return False
 
 
 def _wait_for_url_change(page, before: str, timeout_s: float = 8.0) -> bool:
@@ -895,6 +970,11 @@ def apply_search_request(page, req: "SearchRequest", hint: dict | None = None) -
             if hint.get("postal") and req.zip:      # craigslist localizes via the inline zip
                 applied["located"] = True
             applied["filtered"] = req.price_min is not None or req.price_max is not None
+
+    # Sort last, on the results the search and location produced.
+    if wants_newest_first(req) and hint.get("sort_newest") and (
+            applied["searched"] or applied["categorized"]):
+        applied["sorted"] = sort_newest_first(page, hint)
 
     log.info("apply_search_request: %s → %s", req.describe(), applied)
     return applied

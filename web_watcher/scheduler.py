@@ -1274,6 +1274,10 @@ def _human_first_navigate(page, url: str, watch: Watch) -> bool:
             else:
                 dismiss_popups(page, settle_ms=0)
                 setattr(page, "_ww_searched", True)   # the query is already in the page
+                # A refresh keeps whatever order the page had. If newest-first was lost on the
+                # way (the agent changing a filter), choose it again.
+                if N.wants_newest_first(req):
+                    N.sort_newest_first(page, hint)
                 return True
         else:
             log.info("Human-first nav on %s: on the results already, but going back to search "

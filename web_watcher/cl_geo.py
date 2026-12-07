@@ -577,6 +577,54 @@ _US_STATES = frozenset({
 _CITY_STATE_RE = re.compile(r"([A-Za-z][A-Za-z .'\-]{1,34}),\s*([A-Z]{2})\b")
 
 
+_STATE_NAME_TO_ABBR = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA",
+    "colorado": "CO", "connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA",
+    "hawaii": "HI", "idaho": "ID", "illinois": "IL", "indiana": "IN", "iowa": "IA",
+    "kansas": "KS", "kentucky": "KY", "louisiana": "LA", "maine": "ME", "maryland": "MD",
+    "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+    "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+    "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC",
+    "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT", "vermont": "VT",
+    "virginia": "VA", "washington": "WA", "west virginia": "WV", "wisconsin": "WI",
+    "wyoming": "WY",
+}
+_CITY_THEN_STATE_RE = re.compile(
+    r"((?:[A-Za-z][A-Za-z.'\-]+\s+)?[A-Za-z][A-Za-z.'\-]+),?\s+("
+    + "|".join(sorted((n.replace(" ", r"\s+") for n in _STATE_NAME_TO_ABBR), key=len, reverse=True))
+    + r"|[A-Za-z]{2})\b", re.I)
+
+
+def state_abbr(token: str) -> str | None:
+    """'WA' / 'Washington' -> 'WA'. A two-letter code must be written in CAPITALS: lowercase
+    'or', 'in', 'me', 'ok' and 'hi' are words long before they are states."""
+    t = (token or "").strip()
+    if len(t) == 2:
+        return t if (t.isupper() and t in _US_STATES) else None
+    return _STATE_NAME_TO_ABBR.get(re.sub(r"\s+", " ", t.lower()))
+
+
+def city_state_latlon(text: str) -> tuple[float, float] | None:
+    """Coordinates for a 'City, ST' or 'City Washington' named ANYWHERE in free text.
+
+    "any vehicle under $10000 within 50 miles of Burlington Washington" resolved to nothing:
+    only 'in/near/around <town>' and nationally-unique bare town names were understood, and
+    Burlington is a town in a dozen states. The state the person wrote settles it."""
+    for m in _CITY_THEN_STATE_RE.finditer(text or ""):
+        st = state_abbr(m.group(2))
+        if not st:
+            continue
+        words = m.group(1).split()
+        for size in (2, 1):
+            if len(words) >= size:
+                got = place_latlon_in_state(" ".join(words[-size:]).strip(" .'-"), st)
+                if got:
+                    return got
+    return None
+
+
 def parse_city_state(text: str) -> tuple[str, str] | None:
     """Pull the LAST 'City, ST' out of free text (OfferUp bakes the seller's city into the card
     text, e.g. '2007 BMW 328i $5,000 118k miles Burbank, CA'). Returns (city, ST) or None. Takes
@@ -683,6 +731,9 @@ def zip_from_text(text: str) -> str | None:
     for m in re.finditer(r"\b(\d{5})\b", text):
         if zip_latlon(m.group(1)):
             return m.group(1)
+    named = city_state_latlon(text)            # "Burlington, WA" / "Burlington Washington"
+    if named:
+        return nearest_zip(*named)
     _, loc = _extract_in_place(text)
     if loc is None:
         # A bare town name anywhere in the text — only accept a nationally-UNIQUE one
@@ -940,6 +991,9 @@ def place_from_text(text: str) -> tuple[float, float] | None:
     because it happens to be a nationally-unique town name. The user told us where they meant;
     the preposition is where they said it."""
     text = text or ""
+    named = city_state_latlon(text)            # a town WITH its state is never ambiguous
+    if named:
+        return named
     # 1. "near <place> [ST]" — the stated location. A trailing state abbreviation makes the
     #    lookup exact; otherwise longest-chunk-first with the ambiguity rules unchanged.
     for m in _IN_PLACE_RE.finditer(text):

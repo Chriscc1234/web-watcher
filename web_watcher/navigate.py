@@ -176,7 +176,7 @@ def is_human_first_enabled(site_or_url: str) -> bool:
 # fallback) by REUSING the cl_geo parsers that already understand every site's params + phrasing.
 
 _TERMS_KEYS  = ("query", "q", "_nkw")
-_RADIUS_KEYS = ("search_distance", "_sadis", "radius")
+_RADIUS_KEYS = ("search_distance", "_sadis", "radius", "distance")
 _SORT_KEYS   = ("sort",)
 
 
@@ -288,6 +288,27 @@ def build_search_request(url: str, instruction: str = "") -> SearchRequest:
         radius = int(radius_raw) if radius_raw else None
     except (TypeError, ValueError):
         radius = None
+    if radius is None and instruction:
+        _m = re.search(r"\bwithin\s+(?:a\s+)?(\d{1,3})[\s-]*(?:mi\b|miles?\b)", instruction, re.I)
+        if _m:
+            radius = int(_m.group(1))
+
+    # A stored query that is only a PLACE or a constraint is not something to type into a
+    # search box. The term expander used to emit them ("burlington wa", "cars <10000") and a
+    # watch carrying one searched a town's NAME on another city's Marketplace. Heal it here,
+    # at sweep time, so watches already saved with such a query recover on their own.
+    try:
+        from web_watcher.search_terms import clean_term, subject_terms
+        healed = clean_term(terms_clean)
+        if healed != terms_clean:
+            if not healed and instruction:
+                healed = (subject_terms(instruction) or [""])[0]
+            if healed:
+                log.info("Search terms %r were a place or a constraint, not the item - "
+                         "searching %r instead", terms_clean, healed)
+                terms_clean = healed
+    except Exception as exc:
+        log.debug("search-term heal skipped: %s", exc)
 
     return SearchRequest(
         terms=terms_clean, zip=zip5, radius=radius,

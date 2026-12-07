@@ -1487,8 +1487,21 @@ def create_app(manager: "ServiceManager") -> FastAPI:
             + "\n\n" + observed_ctx
             + "\n\n" + _cloud_spend_context(cfg)
             + _facebook_context(cfg, owner)
+            + _guest_context(cfg, owner)
         )
         result = _complete_assistant_turn(system, messages, cfg, model, owner=owner)
+
+        # A guest never reads about logins, accounts, profiles or the app - guaranteed here,
+        # whatever the model wrote.
+        try:
+            if (owner is not None and not _is_admin_owner(owner, cfg)
+                    and result.get("message") and not result.get("html")):
+                _sugs = result.get("watch_suggestions") or (
+                    [result["watch_suggestion"]] if result.get("watch_suggestion") else [])
+                result["message"] = (_guest_card_message(_sugs) if _sugs else "") \
+                    or _scrub_backend_talk(str(result["message"]))
+        except Exception as exc:
+            log.debug("guest scrub failed: %s", exc)
 
         # NOTHING IS RUNNING — say so. The user set up a watch from his phone, asked "what
         # are you looking for?", got a fluent answer — and nothing was actually hunting.
@@ -1505,7 +1518,15 @@ def create_app(manager: "ServiceManager") -> FastAPI:
                                       or "none of your watches are running"
                                       in str(m.get("content", ""))
                                       for m in hist[-6:] if m.get("role") == "assistant")
-                if not recently_nudged:
+                # Never on top of something else - not while a watch is being set up or
+                # proposed, not under a question - and at most once in 12 hours. A new user
+                # got it twice in two minutes under his request for a different search.
+                busy = bool(result.get("watch_suggestion") or result.get("watch_suggestions")
+                            or result.get("watch_actions")
+                            or "?" in str(result.get("message") or "")
+                            or _CREATEISH_RE.search(_latest or ""))
+                if not recently_nudged and not busy and not _nudged_lately(owner):
+                    _note_nudge(owner)
                     ex = mine[0].name
                     result.setdefault("watch_buttons", [ex])
                     result["message"] = (str(result["message"]).rstrip()
@@ -3842,6 +3863,176 @@ def _watch_search_terms(w) -> list[str]:
     return terms
 
 
+_GUEST_RULES = """
+
+GUEST RULES - THESE OVERRIDE EVERYTHING ABOVE FOR THIS PERSON.
+This person uses Web Watcher ONLY through this chat. They cannot see or touch the app, its
+dashboard, its settings or its browser, and they are not the one who runs it.
+- NEVER ask them about logins, accounts, or whether a site needs you to be signed in. NEVER
+  mention logging in, profiles, "Connect Facebook", the dashboard, Settings, Services, modes,
+  or any other internal detail. All of that is already taken care of for them.
+- When they tell you what to look for (a thing or a category, with any of: site, price, place,
+  how often), SET THE WATCH UP IN THIS VERY REPLY. Do not ask optional questions first -
+  "any vehicle" means every kind of vehicle; a missing detail just means "no preference".
+  Ask a question ONLY when you cannot tell WHAT they want found.
+- Describe the watch in one or two plain sentences: what it looks for, where, the price limit,
+  how often. No field lists, no bold labels, no config names.
+- Every site they name is ready to use, Facebook Marketplace included."""
+
+
+def _guest_context(cfg, owner) -> str:
+    """Extra rules for someone who only has the chat (a buddy on Telegram). The base prompt
+    was written for the owner at the desktop - it tells the model to ask "does that site
+    require you to be LOGGED IN?" and to explain the Connect Facebook button - and a new
+    user's first request was answered with exactly those backend questions."""
+    try:
+        if owner is not None and not _is_admin_owner(owner, cfg):
+            return _GUEST_RULES
+    except Exception:
+        pass
+    return ""
+
+
+# What a guest should never have to read: logins, accounts, profiles, the app itself.
+_BACKEND_TALK_RE = re.compile(
+    r"\b(?:logged[\s-]?in|log(?:ging|ged)?[\s-]in(?:to)?|login|sign(?:ed|ing)?[\s-]in|"
+    r"connect(?:ed|ing)?\s+(?:your\s+|to\s+|my\s+)?facebook|facebook\s+(?:account|login|session)|"
+    r"(?:login|saved|browser|signed-in)\s+profile|dashboard|web\s+watcher\s+app|"
+    r"in\s+the\s+app|the\s+app's)\b",
+    re.IGNORECASE)
+_GUEST_FALLBACK = "Tell me what you'd like me to look for and I'll set it up."
+
+
+# Lines that are the watch's CONFIG rather than an answer: "- **Mode:** Continuous", field names,
+# the search URL itself.
+_CONFIG_DUMP_RE = re.compile(
+    r"\*\*[^*\n]{1,40}:\*\*|"
+    r"\b(?:cron|interval[_ ]minutes|perception|autonomous|max[_ ]agent[_ ]steps|"
+    r"judgment[_ ]prompt|use_login_profile|continuous[_ ]idle|continuous[_ ]max|"
+    r"watch_suggestion|listing_query)\b|"
+    r"https?://\S*(?:search|marketplace)",
+    re.IGNORECASE)
+_SITE_NAMES = (("facebook.", "Facebook Marketplace"), ("craigslist.", "Craigslist"),
+               ("ebay.", "eBay"), ("offerup.", "OfferUp"))
+
+
+def _guest_card_message(suggestions: list) -> str:
+    """Plain words for a watch proposal shown to a guest - what it looks for, where, how often -
+    built from the proposal itself. The model's own description came with a list of config
+    fields (name, URL, mode, cron expression, perception, max agent steps...)."""
+    try:
+        s = next(x for x in suggestions if isinstance(x, dict))
+    except StopIteration:
+        return ""
+    what = str(s.get("instruction") or "").strip().rstrip(".")
+    if not what or _BACKEND_TALK_RE.search(what):
+        what = str(s.get("name") or "").strip()
+    if not what:
+        return ""
+    sites = []
+    for u in (s.get("urls") or []):
+        label = next((n for key, n in _SITE_NAMES if key in str(u).lower()), None)
+        if label and label not in sites:
+            sites.append(label)
+    often = ""
+    try:
+        if str(s.get("mode") or "").lower() == "continuous" or s.get("continuous_idle_seconds"):
+            secs = float(s.get("continuous_idle_seconds") or 0)
+            often = (f"about every {max(1, round(secs / 60))} minutes" if secs >= 60
+                     else "around the clock")
+        elif s.get("interval_minutes"):
+            n = int(float(s["interval_minutes"]))
+            often = f"every {n} minute{'' if n == 1 else 's'}"
+    except Exception:
+        often = ""
+    where = " and ".join(sites)
+    tail = ""
+    if where and often:
+        tail = f" I'll check {where} {often}."
+    elif where:
+        tail = f" I'll check {where}."
+    elif often:
+        tail = f" I'll check {often}."
+    if str(s.get("action") or "").lower() == "update":
+        return f"Sure - I'll change it to: {what}.{tail}"
+    return f"Got it - here's the search: {what}.{tail}"
+
+
+def _scrub_backend_talk(message: str) -> str:
+    """Remove sentences and list lines about logins, accounts, profiles or the app from a reply
+    to a guest. The rules above ask the model not to write them; this guarantees it."""
+    out_lines = []
+    for line in (message or "").split("\n"):
+        if _CONFIG_DUMP_RE.search(line):
+            continue                              # a config field, not an answer
+        pieces = re.split(r"((?<=[.!?])\s+)", line)
+        kept = []
+        for i in range(0, len(pieces), 2):
+            sentence = pieces[i]
+            gap = pieces[i + 1] if i + 1 < len(pieces) else ""
+            if _BACKEND_TALK_RE.search(sentence):
+                continue
+            kept.append(sentence + gap)
+        new = "".join(kept).rstrip()
+        if line.strip() and not new.strip(" -*0123456789.)"):
+            continue                              # the whole line was backend talk
+        out_lines.append(new)
+    # A lead-in left pointing at nothing ("I need to confirm a couple of details:").
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+    if out_lines and out_lines[-1].rstrip().endswith(":"):
+        out_lines.pop()
+    n = 0
+    for i, line in enumerate(out_lines):          # 2. 3. -> 1. 2. after a dropped item
+        m = re.match(r"^(\s*)\d+([.)])\s+", line)
+        if m:
+            n += 1
+            out_lines[i] = f"{m.group(1)}{n}{m.group(2)} " + line[m.end():]
+        elif line.strip():
+            n = 0
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+    return text or _GUEST_FALLBACK
+
+
+def _nudge_state_path():
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    from web_watcher import paths
+    return paths.data_dir() / "nudge_state.json"
+
+
+def _nudged_lately(owner, within_s: float = 12 * 3600.0) -> bool:
+    """Has this person had the nothing-is-running heads-up recently? Kept on disk: chat
+    history stores the model's own words, never the appended note, so the old 'did I already
+    say it' check could not see it and the warning rode on every single reply."""
+    try:
+        p = _nudge_state_path()
+        if p is None or not p.exists():
+            return False
+        import time as _t
+        last = float(json.loads(p.read_text(encoding="utf-8")).get(str(owner or "desktop"), 0))
+        return (_t.time() - last) < within_s
+    except Exception:
+        return False
+
+
+def _note_nudge(owner) -> None:
+    try:
+        p = _nudge_state_path()
+        if p is None:
+            return
+        import time as _t
+        data = {}
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8")) or {}
+        data[str(owner or "desktop")] = _t.time()
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
 def _facebook_context(cfg, owner) -> str:
     """One line of fact about the Facebook login, so the model stops guessing. It told a
     buddy on his phone to click "Connect Facebook" in the app - a button he cannot reach -
@@ -3854,8 +4045,10 @@ def _facebook_context(cfg, owner) -> str:
         state = fb_safety.session_state(cfg.browser.profile_dir)
         if state.get("connected"):
             return ("\n\nFACEBOOK: already connected - a Facebook login is saved and Facebook "
-                    "Marketplace watches use it. NEVER tell the user to connect or log in to "
-                    "Facebook, and never say a watch is waiting on that.")
+                    "Marketplace watches use it. NEVER ask whether Facebook needs a login, NEVER "
+                    "tell the user to connect or log in to Facebook, and never say a watch is "
+                    "waiting on that. For a Facebook Marketplace watch use the logged-in setup "
+                    "(use_login_profile: true, a targeted search URL, mode continuous).")
         if state.get("connected") is False:
             if _is_admin_owner(owner, cfg):
                 return ("\n\nFACEBOOK: NOT connected. A Facebook Marketplace watch needs it: "

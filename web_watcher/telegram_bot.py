@@ -565,6 +565,7 @@ class TelegramBridge:
         """Create/update the proposed watches through the app's own API (the same endpoints the
         dashboard's confirm button uses), and report what happened in plain words."""
         done, already, failed = [], [], []
+        created: list[str] = []
         conflicts: list[tuple[str, dict, list]] = []      # (name, proposed_body, human diffs)
         for s in pending:
             name = str(s.get("name") or "").strip()
@@ -577,6 +578,8 @@ class TelegramBridge:
                     r = httpx.post(f"{self.dashboard_url}/api/watches", json=body, timeout=30.0)
                 if r.status_code < 300:
                     done.append(name or "watch")
+                    if name and str(s.get("action") or "").lower() != "update":
+                        created.append(name)
                 else:
                     detail = ""
                     try:
@@ -603,6 +606,25 @@ class TelegramBridge:
                 log.warning("Telegram: applying %r failed: %s", name, exc)
                 failed.append(f"{name or 'watch'} ({exc})")
 
+        # A watch someone just asked for and confirmed should be HUNTING, not parked behind a
+        # second instruction ("say start the ... watch"). If it cannot start (the Watcher is
+        # paused), the not-running note below still says so.
+        started: list[str] = []
+        for n in created:
+            try:
+                sr = httpx.post(f"{self.dashboard_url}/api/watches/{quote(n)}/action",
+                                json={"action": "start"}, timeout=30.0)
+                body_ok = True
+                try:
+                    body_ok = bool((sr.json() or {}).get("ok", True))
+                except Exception:
+                    pass
+                if sr.status_code < 300 and body_ok:
+                    started.append(n)
+                    log.info("Telegram: started new watch %r right after it was confirmed", n)
+            except Exception as exc:
+                log.warning("Telegram: could not start new watch %r: %s", n, exc)
+
         parts = []
         if done:
             parts.append("✅ Done — " + ", ".join(f"“{n}”" for n in done) + ".")
@@ -613,7 +635,8 @@ class TelegramBridge:
                 r = httpx.get(f"{self.dashboard_url}/api/watches", timeout=15.0)
                 by = {w.get("name"): w for w in (r.json() or [])}
                 stopped = [n for n in done
-                           if n in by and not by[n].get("continuous_running")
+                           if n in by and n not in started
+                           and not by[n].get("continuous_running")
                            and by[n].get("mode") == "continuous"]
                 if stopped:
                     names = " and ".join(f"“{n}”" for n in stopped)
@@ -622,6 +645,9 @@ class TelegramBridge:
                                  f"I'll get hunting.")
             except Exception:
                 pass
+        if started:
+            parts.append("\U0001f7e2 I'm hunting now and will message you when something "
+                         "turns up.")
         if already:
             parts.append("👍 " + ", ".join(f"“{n}”" for n in already)
                          + (" is" if len(already) == 1 else " are")

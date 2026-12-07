@@ -2154,7 +2154,9 @@ def _query_llm(
     try:
         global _ctx_pressure_warned_at
         _fed = int(_reply.get("prompt_eval_count") or 0)
-        if _fed > 0.88 * _AGENT_NUM_CTX and time.monotonic() - _ctx_pressure_warned_at > 600:
+        # ...or was already cut: on Ollama 0.40.21 that reads as exactly half the window + 2.
+        if (_fed > 0.88 * _AGENT_NUM_CTX or _fed == _AGENT_NUM_CTX // 2 + 2) \
+                and time.monotonic() - _ctx_pressure_warned_at > 600:
             _ctx_pressure_warned_at = time.monotonic()
             log.warning("Agent prompt was %d tokens against a %d-token window - past the window "
                         "Ollama silently keeps only the last half. Lower _AGENT_PROMPT_BUDGET.",

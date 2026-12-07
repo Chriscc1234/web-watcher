@@ -164,8 +164,14 @@ def other_program_vram_mb(base_url: str = OLLAMA_BASE):
         return None
 
 
+# What the last courtesy check saw, so a model another project leaves PARKED (a 24-hour
+# keep-alive whose expiry never moves) is recognised as idle at once instead of costing a
+# fresh minute of observation before every single check.
+_FOREIGN_MEMORY: dict = {}
+
+
 def yield_gpu(own, stop_event=None, what: str = "check", *, sleep=None, clock=None,
-              foreign=None, other_mb=None) -> float:
+              foreign=None, other_mb=None, memory=None) -> float:
     """Before a long BACKGROUND job: if someone else is using the card, let them finish first.
 
     Waits while another program's model is in active use (its expiry keeps moving) or while a
@@ -173,12 +179,14 @@ def yield_gpu(own, stop_event=None, what: str = "check", *, sleep=None, clock=No
     starved. Returns the seconds waited. Interactive work (a person's chat) never calls this.
     The keyword arguments exist so the timing can be tested without a card."""
     sleep = sleep or (stop_event.wait if stop_event is not None else time.sleep)
+    if memory is None:
+        memory = _FOREIGN_MEMORY if clock is None else {}     # a test clock gets its own memory
     clock = clock or time.monotonic
     foreign = foreign or (lambda: foreign_models(own))
     other_mb = other_mb or other_program_vram_mb
     start = clock()
-    seen: dict = {}
-    quiet_since = start
+    seen: dict = dict(memory.get("seen") or {})
+    quiet_since = memory.get("since", start) if seen else start
     said = False
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -191,6 +199,7 @@ def yield_gpu(own, stop_event=None, what: str = "check", *, sleep=None, clock=No
         now = clock()
         if theirs != seen:                       # new, or used again since the last look
             seen, quiet_since = dict(theirs), now
+            memory["seen"], memory["since"] = dict(seen), now
         idle = bool(theirs) and (now - quiet_since) >= _COURTESY_QUIET_S
         if not heavy and (idle or not theirs):
             break                                # loaded but nobody is using it
@@ -412,7 +421,10 @@ def _note_context_pressure(model: str, msgs: list, fed, num_ctx: int) -> None:
         chars = sum(len(str(m.get("content") or "")) for m in msgs)
         est = chars // 4                      # measured: ~3.9 chars per token on these prompts
         fed = int(fed or 0)
-        cut = bool(fed) and est > 1_000 and fed < est * 0.6
+        # Exact signature on Ollama 0.40.21 (measured by the local-AI session at 4,096 and
+        # 8,192): a cut prompt is fed exactly half the window plus 2 tokens.
+        halved = bool(fed) and fed == num_ctx // 2 + 2 and est > fed * 1.1
+        cut = halved or (bool(fed) and est > 1_000 and fed < est * 0.6)
         if not cut and est < num_ctx * _CTX_WARN_AT:
             return
         now = time.monotonic()

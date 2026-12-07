@@ -198,3 +198,30 @@ def test_our_own_models_are_not_someone_else():
     own = llm.own_local_models(cfg)
     assert {"qwen2.5:14b", "qwen2.5vl:7b", "qwen3:14b", "qwen2.5:72b"} <= own
     assert "gemma4:12b" not in own and "bge-m3" not in own
+
+
+def test_a_parked_model_costs_one_minute_once_not_before_every_check():
+    """Another project keeps its models loaded for 24 hours. Their expiry never moves, so
+    they are idle - but the check re-learned that for a full minute before EVERY check."""
+    memory = {}
+    parked = lambda: {"gemma4:12b": "2026-12-07T19:00:00", "bge-m3": "2026-12-07T19:00:00"}
+    c = _Clock()
+    first = llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=parked,
+                          other_mb=lambda: 0, memory=memory)
+    assert 60 <= first <= 75                       # the first time: watch it for a minute
+    c.sleep(300)                                   # ...five minutes later, the next check
+    assert llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=parked,
+                         other_mb=lambda: 0, memory=memory) == 0
+    # The moment it is used again, the courtesy is back.
+    used = lambda: {"gemma4:12b": f"moving-{int(c.t // 15)}", "bge-m3": "2026-12-07T19:00:00"}
+    assert llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=used,
+                         other_mb=lambda: 0, memory=memory) >= 60
+
+
+def test_a_halved_prompt_is_recognised_exactly(caplog):
+    """Ollama 0.40.21 feeds a cut prompt exactly half the window plus 2 tokens."""
+    msgs = [{"role": "system", "content": "x" * 44_000}]          # ~11,000 tokens sent
+    llm._ctx_warned_at.clear()
+    with caplog.at_level(logging.WARNING, logger="web_watcher.llm"):
+        llm._note_context_pressure("m9", msgs, fed=16_384 // 2 + 2, num_ctx=16_384)
+    assert "dropped the START" in caplog.text

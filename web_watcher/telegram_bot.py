@@ -171,6 +171,7 @@ class TelegramBridge:
         # Destructive lifecycle actions (delete) held for a yes. Reversible ones (start/stop/
         # enable/disable) are applied immediately — no confirmation needed.
         self._pending_deletes: dict[str, list[dict]] = {}
+        self._load_pending()
         # A create that collided with an existing watch of the same name, whose settings DIFFER.
         # Held for the user to choose update / replace / leave. chat_id -> {"name", "body"}.
         self._pending_conflict: dict[str, dict] = {}
@@ -342,6 +343,7 @@ class TelegramBridge:
             with self._state_lock:
                 sugg_pending = self._pending.pop(to, None)
                 del_pending = self._pending_deletes.pop(to, None)
+            self._save_pending()
             if _is_affirmative(text):
                 self._typing(to)
                 out = []
@@ -468,10 +470,12 @@ class TelegramBridge:
         sugg = _suggestions_of(result)
         if deletes:
             self._pending_deletes[to] = deletes
+            self._save_pending()
             names = ", ".join(f"“{a.get('name')}”" for a in deletes)
             reply = (reply + f"\n\n🗑 Delete {names}? Reply “yes” to confirm.").strip()
         elif sugg:
             self._pending[to] = sugg
+            self._save_pending()
             reply = (reply + "\n\n" + _describe_suggestions(result)).strip()
 
         if send_cards:
@@ -506,6 +510,56 @@ class TelegramBridge:
             else:
                 wbtns = self._watch_buttons_for(wnames, to)
                 self._send(reply or "(no reply)", to, html=as_html, buttons=wbtns)
+
+    # Proposals waiting on a yes used to live only in memory, so any restart - every update -
+    # silently dropped them: the person answered "yes" to a card the bot no longer remembered
+    # and nothing was created (twice in one evening, to a brand-new user). They are small, so
+    # they are simply written to disk on every change and read back at start.
+    _PENDING_FILE = "telegram_pending.json"
+    _PENDING_TTL_S = 12 * 3600.0
+
+    def _pending_path(self):
+        import os as _os
+        if _os.environ.get("PYTEST_CURRENT_TEST"):
+            return None                       # tests opt in by replacing this method
+        from web_watcher import paths
+        return paths.data_dir() / self._PENDING_FILE
+
+    def _save_pending(self) -> None:
+        try:
+            p = self._pending_path()
+            if p is None:
+                return
+            import json as _json
+            data = {"saved_at": time.time(),
+                    "suggestions": {k: v for k, v in self._pending.items() if v},
+                    "deletes": {k: v for k, v in self._pending_deletes.items() if v}}
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(_json.dumps(data), encoding="utf-8")
+            tmp.replace(p)
+        except Exception as exc:
+            log.debug("could not save pending proposals: %s", exc)
+
+    def _load_pending(self) -> None:
+        try:
+            p = self._pending_path()
+            if p is None or not p.exists():
+                return
+            import json as _json
+            data = _json.loads(p.read_text(encoding="utf-8"))
+            if time.time() - float(data.get("saved_at") or 0) > self._PENDING_TTL_S:
+                return
+            for key, target in (("suggestions", self._pending),
+                                ("deletes", self._pending_deletes)):
+                for chat, items in (data.get(key) or {}).items():
+                    if isinstance(items, list) and items:
+                        target[str(chat)] = items
+            n = len(self._pending) + len(self._pending_deletes)
+            if n:
+                log.info("Restored %d proposal(s) still waiting on a yes/no from before the "
+                         "restart", n)
+        except Exception as exc:
+            log.debug("could not load pending proposals: %s", exc)
 
     def _apply_pending(self, pending: list[dict], chat_id: str = "") -> str:
         """Create/update the proposed watches through the app's own API (the same endpoints the

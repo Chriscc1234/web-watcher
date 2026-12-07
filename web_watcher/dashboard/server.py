@@ -1486,6 +1486,7 @@ def create_app(manager: "ServiceManager") -> FastAPI:
             + (("\n\n" + verdict_ctx) if verdict_ctx else "")
             + "\n\n" + observed_ctx
             + "\n\n" + _cloud_spend_context(cfg)
+            + _facebook_context(cfg, owner)
         )
         result = _complete_assistant_turn(system, messages, cfg, model, owner=owner)
 
@@ -3841,6 +3842,32 @@ def _watch_search_terms(w) -> list[str]:
     return terms
 
 
+def _facebook_context(cfg, owner) -> str:
+    """One line of fact about the Facebook login, so the model stops guessing. It told a
+    buddy on his phone to click "Connect Facebook" in the app - a button he cannot reach -
+    on an evening when Facebook was already connected."""
+    try:
+        from web_watcher import fb_safety
+        if fb_safety.is_halted():
+            return ("\n\nFACEBOOK: watching Facebook is PAUSED after a security check. Say so "
+                    "plainly if asked; only the owner can resume it from the dashboard.")
+        state = fb_safety.session_state(cfg.browser.profile_dir)
+        if state.get("connected"):
+            return ("\n\nFACEBOOK: already connected - a Facebook login is saved and Facebook "
+                    "Marketplace watches use it. NEVER tell the user to connect or log in to "
+                    "Facebook, and never say a watch is waiting on that.")
+        if state.get("connected") is False:
+            if _is_admin_owner(owner, cfg):
+                return ("\n\nFACEBOOK: NOT connected. A Facebook Marketplace watch needs it: "
+                        "Settings, then Connect Facebook, in the dashboard.")
+            return ("\n\nFACEBOOK: not connected on this Web Watcher right now. Only the person "
+                    "who runs it can connect it. Never tell this user to click anything in the "
+                    "app; say the owner needs to reconnect Facebook.")
+    except Exception:
+        pass
+    return ""
+
+
 def _cloud_spend_context(cfg) -> str:
     """A one-line spend/budget summary in the chat prompt so the user can just ASK the bot
     'how much have I spent this month / how much is left' and it answers from real numbers.
@@ -4468,6 +4495,43 @@ def _reply_commits_to_action(message: str) -> bool:
     return bool(_COMMIT_RE.search(message or ""))
 
 
+_ENVELOPE_KEYS = ("message", "watch_suggestion", "watch_suggestions", "watch_actions",
+                  "listing_query")
+
+
+def _strip_embedded_envelope(text: str) -> str:
+    """Prose with the model's JSON envelope pasted into the middle of it -> just the prose.
+
+    Seen live the first evening the model could read its whole prompt: "Sure, I'll set that
+    up for you now." followed by the whole {"message": ..., "watch_suggestion": {...}} block
+    went to a person's phone as-is. The card is built by the separate extraction step, so the
+    block is noise to a reader; its own "message" line is kept when it adds something."""
+    if "{" not in text or '"' not in text:
+        return text
+    dec = json.JSONDecoder()
+    start = -1
+    for _ in range(12):                                   # a few candidate braces, not a scan
+        start = text.find("{", start + 1)
+        if start < 0:
+            return text
+        try:
+            obj, end = dec.raw_decode(text[start:])
+        except Exception:
+            continue
+        if isinstance(obj, dict) and any(k in obj for k in _ENVELOPE_KEYS):
+            break
+    else:
+        return text
+    lead = re.sub(r"```(?:json)?\s*$", "", text[:start]).strip()
+    tail = re.sub(r"^\s*```", "", text[start + end:]).strip()
+    inner = obj.get("message") if isinstance(obj.get("message"), str) else ""
+    parts = [lead]
+    if inner.strip() and inner.strip() not in lead:
+        parts.append(inner.strip())
+    parts.append(tail)
+    return "\n\n".join(p for p in parts if p) or text
+
+
 def _prose(content) -> str:
     """Reduce a stored/model message to plain prose. Older turns (and the occasional model
     slip) are raw JSON envelopes; replaying those as conversation context confused the model
@@ -4476,11 +4540,11 @@ def _prose(content) -> str:
         return str(content)
     s = content.strip()
     if not s.startswith("{"):
-        return content
+        return _strip_embedded_envelope(content)
     try:
         o = json.loads(s)
     except Exception:
-        return content
+        return _strip_embedded_envelope(content)
     if isinstance(o, dict):
         if isinstance(o.get("message"), str) and o["message"].strip():
             return o["message"]

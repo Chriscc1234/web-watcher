@@ -220,3 +220,26 @@ def test_recency_words_are_not_search_keywords():
     assert T.clean_term("recently listed cars") == "cars"
     assert T.clean_term("new listings cars") == "cars"
     assert T.clean_term("new tires") == "new tires"            # 'new' alone is part of the item
+
+
+# ── a priced Facebook watch keeps its location ──────────────────────────────────────────
+
+def test_a_priced_facebook_watch_is_still_driven_so_its_location_is_set():
+    """Facebook has no price control mapped, so every Facebook watch with a price cap was
+    refused the human-first path - and the fallback never sets the location. 'Within 50 miles
+    of Burlington' searched Seattle. The price cap is enforced on the results regardless."""
+    req = navigate.build_search_request(SAVED_URL, INSTRUCTION)
+    assert req.price_max == 10000 and req.zip == "98233"
+    assert navigate.can_fully_drive(req, navigate.hints_for(SAVED_URL)) is True
+    # A site with NO price control and no such exemption is still refused (nothing dropped).
+    assert navigate.can_fully_drive(req, {"search_box": "input", "location": {"open": "x"}}) is False
+
+
+def test_the_fallback_types_the_healed_keyword_too(monkeypatch):
+    monkeypatch.setattr(T, "get_term_expansion", lambda intent, db_path=None: [])
+    healed = navigate.heal_url_terms(
+        "https://www.facebook.com/marketplace/search?query=recently+listed+cars&distance=50"
+        "&location=Burlington&sort=date_listed", INSTRUCTION)
+    assert "query=cars&" in healed and "distance=50" in healed and "sort=date_listed" in healed
+    fine = "https://www.facebook.com/marketplace/search?query=macgregor+sailboat"
+    assert navigate.heal_url_terms(fine, "MacGregor sailboats") == fine

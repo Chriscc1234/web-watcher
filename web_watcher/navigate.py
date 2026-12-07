@@ -114,6 +114,10 @@ CONTROL_HINTS: dict[str, dict] = {
         # Watched live: the Marketplace box renders a beat after the SPA loads, the generic
         # fallback won the race, and the sweep searched the whole of Facebook.
         "search_box_strict": True,
+        # The price cap is enforced on every result by the sweep itself, so not being able to
+        # work Facebook's price filter must not disqualify the site from being driven - that
+        # disqualification silently cost every priced Facebook watch its LOCATION.
+        "price_optional": True,
         "location": {
             "open":    'div[role=button][aria-label*="Location:" i], '
                        '[role=button][aria-label*="Location:" i]',
@@ -773,6 +777,28 @@ def _apply_inline_filters(page, req: "SearchRequest", hint: dict) -> bool:
     return True
 
 
+def heal_url_terms(url: str, instruction: str = "") -> str:
+    """The same URL with its keyword replaced by what build_search_request would TYPE: the item,
+    never a place, a price or 'recently listed'. For the paths that read the keyword straight
+    off the URL - without this they typed the raw stored query and bypassed the heal."""
+    try:
+        from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+        want = build_search_request(url, instruction).terms
+        if not want:
+            return url
+        p = urlparse(url)
+        pairs, changed = [], False
+        for k, v in parse_qsl(p.query, keep_blank_values=True):
+            if k.lower() in _TERMS_KEYS and v.strip() and v.strip().lower() != want.lower():
+                pairs.append((k, want))
+                changed = True
+            else:
+                pairs.append((k, v))
+        return urlunparse(p._replace(query=urlencode(pairs))) if changed else url
+    except Exception:
+        return url
+
+
 def can_fully_drive(req: "SearchRequest", hint: dict) -> bool:
     """True only if these hints can apply EVERY part of the request the URL would have — so
     the caller never human-drives a site where it would silently DROP the location or price
@@ -783,7 +809,7 @@ def can_fully_drive(req: "SearchRequest", hint: dict) -> bool:
     if req.zip and not (hint.get("postal") or hint.get("location")):
         return False
     if (req.price_min is not None or req.price_max is not None) and not (
-            hint.get("price_min") or hint.get("price_max")):
+            hint.get("price_min") or hint.get("price_max") or hint.get("price_optional")):
         return False
     # A watch with a CATEGORY is drivable only where we can CLICK that category the way a person
     # does; without the hint the URL path must handle it, or we'd browse the wrong section.

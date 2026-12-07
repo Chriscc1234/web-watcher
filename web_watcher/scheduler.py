@@ -999,7 +999,9 @@ def _run_agent_continuous_sweep(
             already = bool(getattr(page, "_ww_searched", False))
             if cfg.browser.stealth and not already:
                 try:
-                    typed = humanized_search(page, plan["start_url"])
+                    from web_watcher.navigate import heal_url_terms
+                    typed = humanized_search(
+                        page, heal_url_terms(plan["start_url"], watch.instruction))
                 except Exception as exc:
                     log.debug("agent sweep: humanized search errored, falling back: %s", exc)
             elif already:

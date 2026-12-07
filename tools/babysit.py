@@ -206,24 +206,37 @@ def main() -> int:
         flags.append(f"A watch is running but the log has been silent since {last_line:%H:%M} "
                      "(a hung browser or a frozen sweep?).")
 
-    cut = 0
+    # Ollama logs every cut prompt, whoever sent it. The line carries no model name, so each
+    # one is attributed to the model that was loaded most recently before it.
+    ours = {"qwen2.5:14b", "qwen2.5vl:7b", "qwen3:14b", "qwen2.5:72b"}
+    cut_ours, cut_others = 0, Counter()
     try:
         if OLLAMA_LOG.exists():
             with OLLAMA_LOG.open("rb") as fh:
-                fh.seek(max(0, OLLAMA_LOG.stat().st_size - 3_000_000))
+                fh.seek(max(0, OLLAMA_LOG.stat().st_size - 6_000_000))
                 tail = fh.read().decode("utf-8", errors="replace")
+            model = "?"
             for ln in tail.splitlines():
+                m = re.search(r"template selection.*model=registry\.ollama\.ai/library/([\w.:-]+)", ln)
+                if m:
+                    model = m.group(1)
+                    continue
                 if "truncating input prompt" not in ln:
                     continue
                 m = re.search(r"time=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", ln)
                 if m and datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S") >= since:
-                    cut += 1
+                    if model in ours:
+                        cut_ours += 1
+                    else:
+                        cut_others[model] += 1
     except Exception:
         pass
-    print(f"OLLAMA: {cut} prompt truncation(s)")
-    if cut:
-        flags.append(f"Ollama cut {cut} prompt(s) short - a local model is not reading its whole "
-                     "prompt again (see llm.LOCAL_NUM_CTX).")
+    print(f"OLLAMA: {cut_ours} prompt(s) cut for Web Watcher's models"
+          + (f"; {sum(cut_others.values())} for other projects' ({', '.join(cut_others)})"
+             if cut_others else ""))
+    if cut_ours:
+        flags.append(f"Ollama cut {cut_ours} prompt(s) short for a model Web Watcher uses - it is "
+                     "not reading its whole prompt (see llm.LOCAL_NUM_CTX / agent budget).")
 
     esc = api("/api/cloud/escalations")
     b = (esc.get("budget") or {}) if isinstance(esc, dict) else {}

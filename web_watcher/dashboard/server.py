@@ -1378,6 +1378,11 @@ def create_app(manager: "ServiceManager") -> FastAPI:
         """Talk to The Watcher — the same brain as the assistant, but in oversight mode:
         it leads with what it's been observing and can review, look things up, and act."""
         messages: list[dict] = body.get("messages", [])
+        try:
+            from web_watcher import llm as _llm
+            _llm.note_chat_activity()          # the slow self-audit stays out of live chats
+        except Exception:
+            pass
         cfg   = _load_cfg()
         model = cfg.models.effective_council_model
         # owner scopes the whole turn to one Telegram person (their chat_id): they see and act

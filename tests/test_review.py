@@ -283,5 +283,15 @@ def test_an_overdue_review_runs_even_while_watching_is_busy(monkeypatch):
         calls["n"] += 1
         return calls["n"] > 1
     monkeypatch.setattr(m._review_stop, "wait", fake_wait)
+    monkeypatch.setattr("web_watcher.llm._last_chat_at", float("-inf"))   # nobody is chatting
     m._review_scheduler()
     assert started == [1]        # ran anyway rather than deferring forever
+
+    # ...but never on top of a live conversation, however overdue it is. An 813-hour-overdue
+    # review started mid-chat and a message waited two minutes behind its 154 s chunk.
+    started.clear()
+    calls["n"] = 0
+    from web_watcher import llm
+    llm.note_chat_activity()
+    m._review_scheduler()
+    assert started == []

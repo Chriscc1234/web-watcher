@@ -41,6 +41,7 @@ OLLAMA_URL     = "http://127.0.0.1:11434"
 # How long the scheduled self-audit will wait for watching to go quiet before running anyway.
 # A continuous watch is busy nearly always, so an unbounded "wait for idle" means never.
 _REVIEW_BUSY_GRACE_S = 2 * 3600.0
+_REVIEW_CHAT_QUIET_S = 15 * 60.0     # the self-audit waits this long after the last chat turn
 OLLAMA_TIMEOUT = 30.0   # seconds to wait for Ollama to become ready after launch
 
 
@@ -1047,6 +1048,14 @@ class ServiceManager:
                 # defer forever and the audit would never run at all. So we wait only for a
                 # bounded grace period past due, then go ahead: the audit is chunked and releases
                 # the GPU between chunks, and a person's chat jumps the queue regardless.
+                # Never on top of a conversation, however overdue: an 813-hour-overdue review
+                # started five minutes after launch, mid-chat, and one message waited two
+                # minutes behind its single 154 s chunk. Conversations end; this cannot starve.
+                from web_watcher import llm as _llm
+                if _llm.seconds_since_chat() < _REVIEW_CHAT_QUIET_S:
+                    log.debug("chat review: someone chatted %.0f min ago - waiting for quiet",
+                              _llm.seconds_since_chat() / 60)
+                    continue
                 busy = self.orchestrator_running() or bool(
                     self._scheduler and self._scheduler.running_continuous())
                 overdue_by = (time.time() - last - every) if last else every

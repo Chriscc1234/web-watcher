@@ -61,12 +61,28 @@ _gpu_priority_waiting = 0
 _gpu_cv = threading.Condition()
 _GPU_YIELD_MAX_S = 45.0        # longest a background call will stand aside for chat
 
+# When a person last talked to The Watcher (monotonic clock). The slow self-audit reads this so
+# it never STARTS on top of a live conversation: queue-jumping only helps between calls, and one
+# 72b review chunk held the GPU for 154 s while a chat message sat waiting behind it.
+_last_chat_at = float("-inf")
+
+
+def note_chat_activity() -> None:
+    global _last_chat_at
+    _last_chat_at = time.monotonic()
+
+
+def seconds_since_chat() -> float:
+    """Seconds since anyone chatted; infinity if nobody has since the app started."""
+    return time.monotonic() - _last_chat_at
+
 
 @contextlib.contextmanager
 def gpu_slot(priority: bool = False):
     """Serialize local inference on the one GPU, letting interactive work jump the queue."""
     global _gpu_priority_waiting
     if priority:
+        note_chat_activity()
         with _gpu_cv:
             _gpu_priority_waiting += 1
         try:

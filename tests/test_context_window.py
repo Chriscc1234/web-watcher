@@ -59,3 +59,21 @@ def test_a_truncated_prompt_is_reported_in_our_own_log(caplog):
         llm._note_context_pressure("m2", [{"role": "user", "content": "hi"}], fed=12,
                                    num_ctx=16_384)                            # a small prompt
     assert caplog.text == ""
+
+
+def test_the_slow_audit_waits_for_a_quiet_chat(monkeypatch):
+    """An 813-hour-overdue 72b review started mid-conversation and a chat message waited two
+    minutes behind it. Chat activity is recorded, and the scheduler checks it BEFORE the
+    overdue override can wave the review through."""
+    import inspect as _stdlib_inspect
+    from web_watcher import services
+    monkeypatch.setattr(llm, "_last_chat_at", float("-inf"))    # restored after the test
+    assert llm.seconds_since_chat() > 10 ** 6            # nobody has chatted: never blocks
+    llm.note_chat_activity()
+    assert llm.seconds_since_chat() < 5
+    with llm.gpu_slot(priority=True):                    # a chat reply counts as activity too
+        pass
+    assert llm.seconds_since_chat() < 5
+    src = _stdlib_inspect.getsource(services.ServiceManager._review_scheduler)
+    assert src.index("seconds_since_chat") < src.index("overdue_by")
+    assert services._REVIEW_CHAT_QUIET_S >= 600

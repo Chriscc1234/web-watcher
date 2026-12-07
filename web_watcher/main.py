@@ -218,6 +218,20 @@ def main() -> None:
         except Exception as exc:
             log.debug("could not set AppUserModelID: %s", exc)
 
+    # Coming back from an UPDATE restart that the person was not looking at: stay minimized.
+    start_minimized = False
+    try:
+        import json as _json
+        _marker = paths.data_dir() / "restart_window.json"
+        if _marker.exists():
+            _note = _json.loads(_marker.read_text(encoding="utf-8"))
+            _marker.unlink()
+            if time.time() - float(_note.get("at") or 0) < 300 and not _note.get("foreground"):
+                start_minimized = True
+                log.info("Restarted in the background - the dashboard stays minimized")
+    except Exception as exc:
+        log.debug("could not read the restart note: %s", exc)
+
     window_api = _WindowApi()
     # The ?v= stamp makes every app version a DIFFERENT url to the embedded browser, so its cache
     # can never serve last version's page. Without it, WebView2 cached the dashboard HTML (served
@@ -230,13 +244,15 @@ def main() -> None:
         width=BASE_W,
         height=BASE_H,
         min_size=(900, 600),
+        minimized=start_minimized,
         js_api=window_api,   # exposes window.pywebview.api.resize_for_zoom(zoom) to the UI
     )
     window_api.bind(window)
     manager._window = window   # lets the update flow close+relaunch the app
     # Make sure the freshly-placed window is actually reachable (title bar + buttons on
     # screen) — the buddy's first launch opened far right with the buttons cut off.
-    window.events.shown += lambda: _clamp_window_on_screen(window)
+    if not start_minimized:                      # a minimized window has no place to fix
+        window.events.shown += lambda: _clamp_window_on_screen(window)
 
     def _on_closed() -> None:
         log.info("Window closed — shutting down services")

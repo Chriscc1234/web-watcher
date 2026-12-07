@@ -1810,7 +1810,8 @@ def create_app(manager: "ServiceManager", remote_gate: bool = False) -> FastAPI:
     def get_browser_settings():
         cfg = _load_cfg()
         return {"headless": cfg.browser.headless, "stealth": cfg.browser.stealth,
-                "show_agent_cursor": cfg.browser.show_agent_cursor}
+                "show_agent_cursor": cfg.browser.show_agent_cursor,
+                "window": getattr(cfg.browser, "window", "background")}
 
     @app.post("/api/browser")
     def set_browser_settings(body: dict):
@@ -1822,9 +1823,12 @@ def create_app(manager: "ServiceManager", remote_gate: bool = False) -> FastAPI:
             cfg.browser.stealth = bool(body["stealth"])
         if "show_agent_cursor" in body:
             cfg.browser.show_agent_cursor = bool(body["show_agent_cursor"])
+        if str(body.get("window") or "") in ("minimized", "background", "normal"):
+            cfg.browser.window = str(body["window"])
         save(cfg)
         return {"headless": cfg.browser.headless, "stealth": cfg.browser.stealth,
-                "show_agent_cursor": cfg.browser.show_agent_cursor}
+                "show_agent_cursor": cfg.browser.show_agent_cursor,
+                "window": getattr(cfg.browser, "window", "background")}
 
     # ------------------------------------------------------------------
     # Facebook halt — the emergency brake (global, persistent, human-cleared)

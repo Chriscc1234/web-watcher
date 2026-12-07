@@ -155,6 +155,13 @@ class BrowserConfig(BaseModel):
     # doing (trust + debuggability). Power users can turn headless back on in Settings.
     headless: bool = False
     stealth:  bool = True  # human-like mouse/timing behaviour (disable for simple/trusted sites)
+    # Where the watcher's (visible) browser window lives while it works:
+    #   "background" - open, but behind your other windows; never comes forward (default)
+    #   "minimized"  - in the taskbar
+    #   "normal"     - opens like any window (on top when it starts)
+    # All three work identically. "background" is the default because it is the only one a
+    # web page cannot tell apart from a window in use. See web_watcher/winfocus.py.
+    window: str = "background"
     # Draw a visible fake cursor in the agent's browser that follows its synthetic mouse, so
     # you can watch where it's clicking (CDP moves the browser's mouse without moving a
     # visible OS cursor — this dot is what makes the motion visible). Only shows with

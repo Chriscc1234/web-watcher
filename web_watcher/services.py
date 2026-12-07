@@ -395,6 +395,16 @@ class ServiceManager:
         except Exception as exc:
             log.warning("could not write restart flag: %s", exc)
             return False
+        # Remember whether the person was LOOKING at the dashboard. If not, it comes back
+        # minimized: eight update restarts in one evening each put it on top of their work.
+        try:
+            import json as _json
+            from web_watcher import paths as _paths, winfocus as _wf
+            (_paths.data_dir() / "restart_window.json").write_text(
+                _json.dumps({"at": time.time(), "foreground": _wf.foreground_is_ours()}),
+                encoding="utf-8")
+        except Exception as exc:
+            log.debug("could not note the window state for the restart: %s", exc)
         # Closing the window triggers the normal shutdown; launcher sees the flag + relaunches.
         if self._window is not None:
             try:

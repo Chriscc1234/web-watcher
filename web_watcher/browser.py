@@ -25,6 +25,7 @@ import logging
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -341,6 +342,41 @@ _PROFILE_ACQUIRE_TIMEOUT = 120.0  # seconds to wait for the profile before givin
 
 # JS injected into every page before any site script.  Supplements playwright-stealth
 # with patches it doesn't cover: CDP window artifacts and Notification API.
+# A MINIMIZED window tells the page so: screenX/screenY read -32000 and the outer size is the
+# taskbar stub (160x28) around a full-size page area - a combination no browser in use can
+# have, while the watcher is scrolling and clicking in it. Measured 2026-12-06. Whenever the
+# window is minimized (by setting, or because the person minimized it), report what an open,
+# maximized window reports. When it is not minimized the real values pass through untouched.
+_MINIMIZED_MASK_JS = """
+(function () {
+    try {
+        var dsx = Object.getOwnPropertyDescriptor(window, 'screenX');
+        if (!dsx || !dsx.get) return;
+        var realSX = dsx.get;
+        var isMin = function () { try { return realSX.call(window) <= -30000; } catch (e) { return false; } };
+        var fakes = {
+            screenX: function () { return 0; },
+            screenY: function () { return 0; },
+            screenLeft: function () { return 0; },
+            screenTop: function () { return 0; },
+            outerWidth: function () { return window.innerWidth; },
+            outerHeight: function () { return window.innerHeight + 87; }
+        };
+        Object.keys(fakes).forEach(function (name) {
+            var d = Object.getOwnPropertyDescriptor(window, name);
+            if (!d || !d.get) return;
+            var real = d.get;
+            try {
+                Object.defineProperty(window, name, {
+                    get: function () { return isMin() ? fakes[name]() : real.call(window); },
+                    set: d.set, configurable: true, enumerable: d.enumerable
+                });
+            } catch (e) {}
+        });
+    } catch (e) {}
+})();
+"""
+
 _EXTRA_STEALTH_JS = """
 (function () {
 
@@ -493,8 +529,15 @@ class BrowserSession:
         clean_launch:   bool | None = None,
         spoof_ua:       bool | None = None,
         record_video_dir: str | Path | None = None,
+        window_mode: str | None = None,
     ) -> None:
         self._headless = headless
+        # "minimized" | "background" | "normal"; None = read browser.window from the config.
+        self._window_mode = window_mode
+        self._hwnds: set = set()
+        self._wins_before: set = set()
+        self._fg_before = 0
+        self._window_settled = False
         # `inject_patches` USED TO MEAN THREE UNRELATED THINGS AT ONCE — whether to add init
         # scripts, which launch flags to use, and whether to spoof the User-Agent. One boolean
         # silently steering three concerns is how this file drifted: a fix aimed at one of them
@@ -638,7 +681,56 @@ class BrowserSession:
         """
         return ""
 
+    def _window_mode_now(self) -> str:
+        if self._window_mode is None:
+            try:
+                from web_watcher.config import load_config
+                self._window_mode = str(getattr(load_config().browser, "window", "") or "background")
+            except Exception:
+                self._window_mode = "background"
+        return self._window_mode if self._window_mode in ("minimized", "background", "normal") \
+            else "background"
+
+    def _settle_window(self, wait_s: float = 0.0) -> None:
+        """Keep this session's browser window out of the person's way (see winfocus.py):
+        minimized without activating anything, or pushed behind their windows. Never for a
+        hidden browser, and never for a window a PERSON is driving (the Facebook sign-in)."""
+        if self._headless or not self._inject_scripts:
+            return
+        try:
+            from web_watcher import winfocus
+            mode = self._window_mode_now()
+            if mode == "normal":
+                return
+            if not self._hwnds:
+                deadline = time.monotonic() + max(0.0, wait_s)
+                while True:
+                    self._hwnds = winfocus.watcher_windows() - self._wins_before
+                    if self._hwnds or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            if not self._hwnds:
+                return
+            if mode == "minimized":
+                if winfocus.minimize_quietly(self._hwnds) and not self._window_settled:
+                    log.info("Browser window minimized (it keeps working in the taskbar)")
+            elif not self._window_settled:
+                had_keyboard = winfocus.foreground() in self._hwnds
+                winfocus.send_to_back(self._hwnds)
+                if had_keyboard and self._fg_before and self._fg_before not in self._hwnds:
+                    winfocus.restore(self._fg_before)
+                log.info("Browser window opened behind your other windows")
+            self._window_settled = True
+        except Exception as exc:
+            log.debug("could not settle the browser window: %s", exc)
+
     def __enter__(self) -> "BrowserSession":
+        try:
+            from web_watcher import winfocus
+            self._wins_before = winfocus.watcher_windows()
+            self._fg_before = winfocus.foreground()
+        except Exception:
+            pass
         self._pw = sync_playwright().start()
         if self._persistent:
             self._enter_persistent()
@@ -660,9 +752,19 @@ class BrowserSession:
         # beforeprint/alert/confirm/prompt are the same hazard. The label guard in fb_safety
         # stops the agent CHOOSING these; this stops the page from doing it regardless.
         self._context.add_init_script(_NO_NATIVE_DIALOGS_JS)
+        self._context.add_init_script(_MINIMIZED_MASK_JS)
         # Visible fake cursor (opt-in) so you can watch where the agent's mouse goes.
         if self._show_cursor:
             self._context.add_init_script(_CURSOR_JS)
+        # A persistent profile's window exists already; an ordinary session's appears with its
+        # first page (new_page settles that one). A tab opened by the PAGE itself (a link with
+        # target=_blank the agent clicked) would restore a minimized window, so settle again
+        # whenever a page appears.
+        self._settle_window(wait_s=2.0 if self._persistent else 0.0)
+        try:
+            self._context.on("page", lambda _p: self._settle_window())
+        except Exception:
+            pass
         return self
 
     @property
@@ -1004,6 +1106,7 @@ class BrowserSession:
         assert self._context is not None
         page = self._context.new_page()
         _apply_stealth(page)
+        self._settle_window(wait_s=0.0 if self._hwnds else 2.0)
         return page
 
     def wait_until_closed(self, poll_seconds: float = 1.0,

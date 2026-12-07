@@ -695,6 +695,17 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--blue)}
         <span id="browser-visible-label" style="font-size:13px;color:var(--dim)">Headless</span>
       </label>
     </div>
+    <div class="service-card" style="display:flex;align-items:center;gap:20px;padding:16px 20px;max-width:600px;margin-top:10px">
+      <div style="flex:1">
+        <div style="font-weight:600;margin-bottom:4px">Where the browser window sits</div>
+        <div style="font-size:12px;color:var(--dim)">Behind my windows keeps the watcher's browser open but underneath everything else: it never comes forward or takes your keyboard. You can also minimize it yourself at any time. Applies the next time a watch opens its browser.</div>
+      </div>
+      <select id="browser-window-sel" onchange="setBrowserWindow(this.value)" style="background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px">
+        <option value="background">Behind my windows</option>
+        <option value="minimized">Minimized</option>
+        <option value="normal">Normal</option>
+      </select>
+    </div>
     <div class="service-card" style="display:flex;align-items:center;gap:20px;padding:16px 20px;max-width:600px;margin-top:10px" id="stealth-row">
       <div style="flex:1">
         <div style="font-weight:600;margin-bottom:4px">Browse like a person</div>
@@ -3597,7 +3608,14 @@ async function loadBrowserSettings() {
   try {
     const s = await api('/api/browser');
     _applyBrowserSettings(s.headless, s.stealth, s.show_agent_cursor);
+    const sel = document.getElementById('browser-window-sel');
+    if (sel && s.window) sel.value = s.window;
   } catch(_) {}
+}
+
+async function setBrowserWindow(val) {
+  try { await api('/api/browser', {method:'POST', body:JSON.stringify({window: val})}); }
+  catch(e) { console.error('browser window setting failed', e); }
 }
 
 function _applyBrowserSettings(headless, stealth, cursor) {

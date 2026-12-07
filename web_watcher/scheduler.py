@@ -1743,6 +1743,31 @@ def _open_listing_tab(page, ctx, url: str, stop_event=None):
     return tab
 
 
+def _watcher_window_minimized() -> bool:
+    """Is this app's browser window minimized right now? Then nothing may open a new tab:
+    a new tab RESTORES a minimized Chrome window and gives it the keyboard (measured)."""
+    try:
+        from web_watcher import winfocus
+        return winfocus.any_minimized(winfocus.watcher_windows())
+    except Exception:
+        return False
+
+
+def _back_to_results(page, results_url) -> None:
+    """After reading an ad in the results tab itself, return to the results."""
+    try:
+        page.go_back(timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
+    except Exception as exc:
+        log.debug("go_back after an in-place read failed: %s", exc)
+    try:
+        here = (page.url or "").split("?")[0].rstrip("/")
+        want = (results_url or "").split("?")[0].rstrip("/")
+        if want and here != want:
+            page.goto(results_url, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
+    except Exception as exc:
+        log.debug("could not return to the results after an in-place read: %s", exc)
+
+
 def _capture_listing_bodies(page, listings: list, stop_event=None) -> None:
     """
     Deep-read each NEW listing: open its ad page in a background tab (the agent's main
@@ -1761,6 +1786,10 @@ def _capture_listing_bodies(page, listings: list, stop_event=None) -> None:
         tabs_before = list(ctx.pages)
     except Exception:
         tabs_before = None
+    try:
+        results_url = page.url or None
+    except Exception:
+        results_url = None
     fetched = 0
     for i, l in enumerate(listings):
         if stop_event is not None and stop_event.is_set():
@@ -1774,12 +1803,22 @@ def _capture_listing_bodies(page, listings: list, stop_event=None) -> None:
             if not nap(random.uniform(4.0, 11.0), stop_event):
                 break
         tab = None
+        in_place = False
         try:
-            # Opened like a person: Ctrl+click the card, read it in its own tab (see
-            # _open_listing_tab — the referrer and click origin come with it for free).
-            tab = _open_listing_tab(page, ctx, l.url, stop_event)
-            if tab is None:
-                break                           # stop requested while it loaded
+            in_place = _watcher_window_minimized()
+            if in_place:
+                # The window is minimized (the default, or the person minimized it). A new
+                # tab would restore it and take their keyboard, so read the ad in THIS tab -
+                # arriving from the results page, like following the link - and go back.
+                page.goto(l.url, timeout=NAV_TIMEOUT, wait_until="domcontentloaded",
+                          referer=results_url)
+                tab = page
+            else:
+                # Opened like a person: Ctrl+click the card, read it in its own tab (see
+                # _open_listing_tab - the referrer and click origin come with it for free).
+                tab = _open_listing_tab(page, ctx, l.url, stop_event)
+                if tab is None:
+                    break                       # stop requested while it loaded
             dismiss_popups(tab, settle_ms=0)
             # Spend a believable amount of time ON the ad — scrolling the description,
             # looking at the photos — BEFORE scraping it. Reading first also means the
@@ -1815,13 +1854,16 @@ def _capture_listing_bodies(page, listings: list, stop_event=None) -> None:
             log.warning("Body fetch failed for %s: %s: %s",
                         l.url[:70], type(exc).__name__, str(exc)[:140])
         finally:
-            if tab is not None:
+            if in_place:
+                _back_to_results(page, results_url)
+            elif tab is not None:
                 try:
                     tab.close()
                 except Exception:
                     pass
                 try:
-                    page.bring_to_front()       # back to the results, like closing a tab
+                    if not _watcher_window_minimized():      # bring_to_front restores too
+                        page.bring_to_front()   # back to the results, like closing a tab
                 except Exception:
                     pass
     # A Ctrl+click tab that turned up AFTER its wait gave up is still open — never leave a

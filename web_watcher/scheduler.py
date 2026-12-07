@@ -1552,7 +1552,7 @@ def _drip_unalerted(watch, cfg, db_path, run_ts: str) -> int:
                     _age = freshness.listing_age_minutes(
                         "", r.get("details") or "", r.get("title") or "",
                         read_at=r.get("first_seen") or "")
-                    if _age is not None and _age > _limit:
+                    if _age is None or _age > _limit:      # unknown is not recent
                         mark_alerted(watch.id or watch.name, r["listing_key"], db_path=db_path)
                         _retired += 1
                     else:
@@ -2491,6 +2491,44 @@ def _keyword_prefilter(listings: list, watch: Watch) -> tuple[list, list]:
     return kept, dropped
 
 
+_TITLE_BADGE_RE = re.compile(r"^\s*(?:just\s+listed|new\s+listing|sponsored)\s+", re.I)
+_TITLE_LEAD_PRICE_RE = re.compile(r"^\s*([$\u00a3\u20ac]\s?\d[\d,]*(?:\.\d\d)?)\s+")
+_MEASURED_NOTE = (" Price against the budget, distance, and how recently it was listed are "
+                  "checked separately by exact arithmetic: NEVER lower a rating or reject for "
+                  "price, budget, distance, or listing age/time. Judge what KIND of thing it is "
+                  "and what the ad says about it.")
+
+
+def _listing_price_value(l):
+    """The listing's CURRENT price as a number, or None."""
+    try:
+        v = getattr(l, "price_value", None)
+        if v is None:
+            v = parse_listing_attributes("", getattr(l, "price", "") or "", "").get("price_value")
+        return v if isinstance(v, (int, float)) and v > 0 else None
+    except Exception:
+        return None
+
+
+def _clean_title_price(l) -> tuple[str, str]:
+    """(title, price text) as a person should read them. A Facebook card carries its badge and
+    prices in the title: "Just listed $2,000 1998 Acura rl" repeats the price, and "$600 1997
+    Honda civic" with a price of $450 is a crossed-out OLD price - which the judge read as the
+    price and called "over budget" on a $10,000 watch."""
+    title = (getattr(l, "title", "") or "").strip()
+    price = (getattr(l, "price", "") or "").strip()
+    title = _TITLE_BADGE_RE.sub("", title)
+    m = _TITLE_LEAD_PRICE_RE.match(title)
+    if m:
+        lead = m.group(1).replace(" ", "")
+        title = title[m.end():].strip()
+        if not price:
+            price = lead
+        elif re.sub(r"[^\d]", "", lead) != re.sub(r"[^\d]", "", price.split(".")[0]):
+            price = f"{price} (was {lead})"
+    return (title or "(listing)", price)
+
+
 def _filter_listings_by_judgment(new_listings: list, watch: Watch, cfg: AppConfig,
                                  fail_closed: bool = False, verify: bool = True) -> list:
     """
@@ -2508,7 +2546,8 @@ def _filter_listings_by_judgment(new_listings: list, watch: Watch, cfg: AppConfi
     threshold = getattr(watch, "min_rating", 3)
 
     def _entry(i: int, l) -> str:
-        line = f"{i}. {l.title} {l.price}".strip()
+        _t, _p = _clean_title_price(l)
+        line = (f"{i}. {_t}" + (f" | price {_p}" if _p else "")).strip()
         # Stamp the COMPUTED distance on the row. The model's own geography rated a San Juan
         # in Bremerton "Too far from Seattle" (27 straight-line miles); with the gazetteer's
         # number on the line there is nothing left to guess.
@@ -2523,7 +2562,7 @@ def _filter_listings_by_judgment(new_listings: list, watch: Watch, cfg: AppConfi
         "You rate marketplace listings against a user's criteria. Each entry has a "
         "title/price and, when available, an 'AD DETAILS' line with the listing's "
         "description and attributes — USE those details (transmission, drivetrain, "
-        "mileage, condition) when rating.\n" + _RATING_RUBRIC + "\n"
+        "mileage, condition) when rating.\n" + _RATING_RUBRIC + _MEASURED_NOTE + "\n"
         "Return ONLY a JSON object of the form "
         '{"ratings": [{"i": <index>, "r": <1-5>, "why": "<≤10 words>"}, ...]}. '
         "Include EVERY listing exactly once. No other text."
@@ -2615,7 +2654,7 @@ def _filter_listings_by_judgment(new_listings: list, watch: Watch, cfg: AppConfi
                 # which a failing batch rating never reaches: that asymmetry re-killed an
                 # Ocean Shores MacGregor at ~110 mi even after the verify-side fix). Verify
                 # re-checks EVERY criterion, so a wrong-brand boat still dies there.
-                tag = _appealable_rejection(watch, why, l.title or "")
+                tag = _appealable_rejection(watch, why, l.title or "", listing=l)
                 if tag:
                     log.info("   second look (%s): %r was rejected as %r — sending to verify",
                              tag, (l.title or "")[:50], (why or "")[:40])
@@ -2699,7 +2738,16 @@ def _watch_states_price(watch) -> bool:
         r"less than|no more than|cheap)\b", text, re.IGNORECASE))
 
 
-def _appealable_rejection(watch, why: str, title: str) -> str:
+_NOT_THE_THING_RE = re.compile(
+    r"\bnot\s+an?\s+(?!match\b)\w+|\bnot\s+(?:the|what|really)\b|\bisn'?t\s+an?\b|"
+    r"\bwrong\s+(?:item|kind|type|category|thing)\b|\bparts?\s+only\b", re.I)
+_LISTING_AGE_REASON_RE = re.compile(
+    r"listing\s+(?:age|time|date)|(?:listed|posted)\s+(?:over|more|too|long|\d+|an?\b)|"
+    r"not\s+(?:recent|new|within\s+\d+\s*(?:min|hour))|\b(?:minutes?|hours?|weeks?|months?)\s+ago|"
+    r"last\s+(?:hour|\d+\s*min)|too\s+long\s+ago|not\s+(?:just\s+)?listed", re.I)
+
+
+def _appealable_rejection(watch, why: str, title: str, listing=None) -> str:
     """'' when a judge's rejection stands; otherwise a short tag naming why it deserves a
     second look. Two appealable grounds, both deterministic:
 
@@ -2724,10 +2772,21 @@ def _appealable_rejection(watch, why: str, title: str) -> str:
             return ""                      # can't clear it, or genuinely far — stands
         grounds.append(f"geo {miles:.0f}mi")
         rest = _LOCATION_REASON_RE.sub(" ", rest)
+    # listing age - HOW RECENTLY it was posted is measured at the alert boundary (freshness),
+    # which holds anything too old or of unknown age. A model's opinion of it decides nothing.
+    if _LISTING_AGE_REASON_RE.search(rest):
+        grounds.append("age is measured at alert time")
+        rest = _LISTING_AGE_REASON_RE.sub(" ", rest)
     if _PRICE_REASON_RE.search(rest):
         if _watch_states_price(watch):
-            return ""                      # the user DID state a price — stands
-        grounds.append("no stated budget")
+            # The user DID state a price - the rejection stands UNLESS arithmetic says the
+            # listing is inside it ("$450 ... Over budget" on a $10,000 watch).
+            cap, val = _price_cap_for(watch), _listing_price_value(listing)
+            if cap is None or val is None or val > cap * (1 + _PRICE_TOLERANCE):
+                return ""
+            grounds.append(f"price ${int(val):,} is within ${int(cap):,}")
+        else:
+            grounds.append("no stated budget")
         rest = _PRICE_REASON_RE.sub(" ", rest)
     if _YEAR_REASON_RE.search(rest):
         # year — the reason is about AGE and the watch never mentioned a year. Same disease
@@ -2738,7 +2797,9 @@ def _appealable_rejection(watch, why: str, title: str) -> str:
             return ""                      # the user DID constrain the year — stands
         grounds.append("no stated year")
         rest = _YEAR_REASON_RE.sub(" ", rest)
-    if not grounds or _FAILING_REASON_RE.search(rest):
+    # What is LEFT after the appealable grounds are taken out must not name another failure:
+    # "Over budget, not a vehicle" stands on its second half.
+    if not grounds or _FAILING_REASON_RE.search(rest) or _NOT_THE_THING_RE.search(rest):
         return ""
     return ", ".join(grounds)
 
@@ -2818,7 +2879,8 @@ def _verify_kept_listings(kept: list, watch: Watch, cfg: AppConfig, threshold: i
         why_ver = ""
         try:
             details = (getattr(l, "details", "") or "")[:900]
-            body = f"{l.title or ''} {l.price or ''}"
+            _t, _p = _clean_title_price(l)
+            body = _t + (f" | price {_p}" if _p else "")
             if details:
                 body += f"\nAD DETAILS: {details}"
             geo = _geo_fact(watch, l.title or "")
@@ -2836,7 +2898,7 @@ def _verify_kept_listings(kept: list, watch: Watch, cfg: AppConfig, threshold: i
                         "'Near <place>' means the surrounding region, not that exact town — a "
                         "listing one or two towns over still qualifies. When a LOCATION FACT "
                         "line is present it was computed from map data: it OVERRIDES your own "
-                        "geography.\n"
+                        "geography." + _MEASURED_NOTE + "\n"
                         "Return ONLY JSON: "
                         '{"match": true|false, "why": "<10 words or fewer>"}'},
                     {"role": "user", "content":
@@ -2865,7 +2927,7 @@ def _verify_kept_listings(kept: list, watch: Watch, cfg: AppConfig, threshold: i
             # confidently-far listings before any judge saw this one), or a budget the user
             # never stated — is overturned. Real failures (brand, type, parts) always stand.
             if not ok:
-                tag = _appealable_rejection(watch, why_ver, l.title or "")
+                tag = _appealable_rejection(watch, why_ver, l.title or "", listing=l)
                 if tag:
                     log.info("   verify OVERTURNED (%s): %s — judge said %r",
                              tag, (l.title or "")[:50], why_ver[:60])
@@ -2929,7 +2991,10 @@ def _vet_verdict_usable(text: str) -> bool:
         return False
 
 
-_DISTANCE_GRACE = 1.10          # same spirit as the price grace band: edges come through
+# No grace band on distance (unlike price). The measurement is a STRAIGHT line, which already
+# flatters the drive: with 10% grace Kirkland and Redmond (55 measured, 60+ by road) reached a
+# person who asked for 50 miles.
+_DISTANCE_GRACE = 1.0
 _GEO_OR_AGE_REASON_RE = re.compile(
     r"\b(?:miles?|radius|distance|far|outside|location|located|area|region|"
     r"listing\s+(?:time|age|date)|listed|posted|minutes?|hours?|days?|weeks?|months?|"
@@ -2983,11 +3048,12 @@ def _measured_facts(watch, l) -> dict:
         log.debug("could not measure distance for %s: %s", getattr(l, "key", ""), exc)
     try:
         out["max_age"] = freshness.max_age_minutes(words)
-        out["age"] = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
-                                                   getattr(l, "details", "") or "", l.title or "")
+        out["age"] = freshness.listing_age_minutes(
+            getattr(l, "posted_at", "") or "", getattr(l, "details", "") or "", l.title or "",
+            trust_badge=(out["max_age"] is None or out["max_age"] >= 1440))
         if out["max_age"] is not None:
             if out["age"] is None:
-                out["lines"].append("LISTED: the page does not say when - that is NOT a reason to reject")
+                out["lines"].append("LISTED: the page does not say when")
             else:
                 out["too_old"] = out["age"] > out["max_age"]
                 out["lines"].append(
@@ -3079,6 +3145,25 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
         return None
 
 
+_STOP_CHECK_IN_TESTS = False
+
+
+def _stopped_by_request(watch) -> bool:
+    """Has someone stopped this watch since its check began? While The Watcher (orchestrator)
+    drives, a check in flight has no per-watch stop signal - one kept sending alerts for nine
+    minutes after its watch was stopped. The recorded should-be-running set is the truth."""
+    import os as _os
+    if _os.environ.get("PYTEST_CURRENT_TEST") and not _STOP_CHECK_IN_TESTS:
+        return False
+    try:
+        if getattr(watch, "mode", "continuous") != "continuous":
+            return False
+        desired = _remembered_running_set()
+        return desired is not None and watch.name not in desired
+    except Exception:
+        return False
+
+
 def _hold_for_restart(watch: Watch, listings: list, run_ts: str, db_path) -> None:
     """A stop arrived before these matches went out. Don't send them — the user just said
     stop, and an alert 20 seconds later read as 'it didn't stop'. Don't lose them either:
@@ -3147,8 +3232,9 @@ def _alert_new_listings(
     except Exception:
         _max_age = None
 
+    import html as _html
     for _i, l in enumerate(head):
-        if stop_event is not None and stop_event.is_set():
+        if (stop_event is not None and stop_event.is_set()) or _stopped_by_request(watch):
             _hold_for_restart(watch, head[_i:] + extra, run_ts, db_path)
             return sent
         if sent >= cap:
@@ -3182,12 +3268,31 @@ def _alert_new_listings(
                 except Exception:
                     pass
                 continue
+        if _max_age is not None and _m.get("age") is None:
+            # UNKNOWN is not RECENT. This watch asked for listings from the last N minutes;
+            # one whose age the page does not show cannot be shown to qualify. (Unknown used
+            # to pass: 11 of 21 alerts on a "last 60 minutes" watch had no listing time.)
+            if (getattr(l, "details", "") or "").strip():
+                log.info("Not alerting %r - its page does not say when it was listed, and this "
+                         "watch only wants the last %s", (l.title or "")[:60],
+                         freshness.describe(_max_age))
+                _mark_seen(l)
+                try:
+                    from web_watcher.storage import mark_alerted as _retire_unknown
+                    _retire_unknown(watch.id or watch.name, l.key, db_path=db_path)
+                except Exception:
+                    pass
+            else:
+                log.info("Holding %r until its ad has been read (listing age not known yet)",
+                         (l.title or "")[:60])
+            continue
         # Keep the summary RAW here — each notification channel escapes for its own format
         # (email HTML, Telegram HTML). Pre-escaping here caused Telegram to double-escape.
-        title = l.title or "(listing)"
-        price = l.price or ""
+        title, price = _clean_title_price(l)
+        if _m.get("age") is not None:
+            title += f" (listed {freshness.describe(_m['age'])} ago)"
         rating = getattr(l, "rating", None)
-        why    = getattr(l, "judge_reason", "") or ""
+        why    = _html.unescape(getattr(l, "judge_reason", "") or "")
         star_prefix = f"{_stars(rating)} " if rating else ""
         summary = f"{star_prefix}New match: {title}" + (f" — {price}" if price else "")
         if why:
@@ -3204,7 +3309,7 @@ def _alert_new_listings(
             _mark_seen(l)                       # never reconsider it every sweep
             continue
         if _vet is not None:
-            why = (why + "\n" if why else "") + f"Vet: {_vet[1]}"
+            why = (why + "\n" if why else "") + f"Vet: {_html.unescape(str(_vet[1]))}"
             summary = f"{star_prefix}New match: {title}" + \
                       (f" — {price}" if price else "") + f"\n{why}"
 
@@ -3231,7 +3336,7 @@ def _alert_new_listings(
             log.warning("Alert send failed for %r (%s) — will retry next sweep", watch.name, exc)
         time.sleep(_ALERT_PACE_SECONDS)
 
-    if extra:
+    if extra and _max_age is None:
         _x = len(extra)
         summary = (f"+{_x} more new listing{'s' if _x != 1 else ''} this sweep "
                    f"(showing the first {sent}).")

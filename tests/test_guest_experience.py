@@ -174,7 +174,11 @@ def test_a_listings_age_is_read_from_the_page_or_its_date():
     fb = "2006 Subaru Forester\nListed 7 weeks ago in Burlington, WASend seller a message"
     assert F.listing_age_minutes(details=fb, now=now) == 7 * 10080
     assert F.listing_age_minutes(details="Listed an hour ago in Mount Vernon, WA", now=now) == 60
-    assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now) == 0
+    # The card BADGE is not a time (an ad wearing it said "Listed 5 hours ago" on its page).
+    assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now) is None
+    assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now,
+                                 trust_badge=True) == 0
+    assert F.listing_age_minutes(details="Listed just now in Burlington, WA", now=now) == 0
     assert F.listing_age_minutes(posted_at=(now - timedelta(minutes=45)).isoformat(), now=now) == 45
     assert F.listing_age_minutes(details="Runs great, clean title.", now=now) is None   # unknown
     # Read three hours ago as "20 minutes old": it is 200 minutes old now.
@@ -207,7 +211,7 @@ def test_a_listing_older_than_the_limit_is_never_alerted(monkeypatch, tmp_path):
                         lambda wid, key, db_path=None: retired.append(key))
     n = sch._alert_new_listings(watch, NS(notifications=NS()), [old, new, unknown],
                                 "2026-12-06T18:30:00", tmp_path)
-    assert n == 2 and sent == ["https://x/2", "https://x/3"]   # unknown age is not "old"
+    assert n == 1 and sent == ["https://x/2"]                   # unknown age is not RECENT
     assert "fb:1" in retired                                    # ...and it leaves the backlog
 
     watch.instruction = "Find vehicles under $10,000"           # no limit asked for: all three go
@@ -275,11 +279,11 @@ def test_distance_and_age_are_measured():
                                       "Listed 3 hours ago in Seattle, WA"))
     assert far["too_far"] and far["too_old"]
     fresh = sch._measured_facts(w, _car("c", "Just listed $1,600 2007 Acura tl Marysville, WA"))
-    assert fresh["age"] == 0 and not fresh["too_old"]
+    assert fresh["age"] is None and not fresh["too_old"]      # a badge is not a time
     unknown = sch._measured_facts(w, _car("d", "2009 Kia sorento LX", "Clean title"))
     assert unknown["miles"] is None and unknown["age"] is None
     assert not unknown["too_far"] and not unknown["too_old"]      # unknown is never a rejection
-    assert any("NOT a reason to reject" in line for line in unknown["lines"])
+    assert any("does not say when" in line for line in unknown["lines"])
 
 
 def test_a_rejection_that_contradicts_a_measurement_is_overruled(monkeypatch, tmp_path):
@@ -317,6 +321,8 @@ def test_too_far_never_reaches_the_phone_and_the_roundup_counts_what_was_sent(mo
     from types import SimpleNamespace as NS
     w = _burlington_watch()
     w.continuous_max_alerts = 2
+    # No age limit here: this test is about distance and the roundup count.
+    w.instruction = "Find vehicles priced under $10,000 within 50 miles of Burlington, WA"
     cars = [_car("far", "2005 Mazda mazda6 s Seattle, WA"),               # 58 miles: never sent
             _car("no1", "2015 Honda accord Everett, WA"),                  # vet says no
             _car("ok1", "Just listed 1998 Acura rl Everett, WA"),

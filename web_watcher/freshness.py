@@ -76,7 +76,8 @@ def max_age_minutes(text: str) -> int | None:
 
 
 def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
-                        now: datetime | None = None, read_at: str = "") -> float | None:
+                        now: datetime | None = None, read_at: str = "",
+                        trust_badge: bool = False) -> float | None:
     """Minutes since the listing was posted, or None when nothing says.
 
     posted_at is an absolute date (craigslist, eBay). Facebook gives only "Listed 7 weeks ago"
@@ -104,7 +105,12 @@ def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
     m = _AGO_RE.search(blob)
     if m:
         return _count(m.group(1)) * _unit_minutes(m.group(2)) + since_read
-    if _JUST_RE.search(title or "") or _JUST_RE.search(details or ""):
+    # "Listed just now" in the ad's own text is a time. A "Just listed" BADGE on the card is
+    # not: Facebook keeps it up for hours (an ad wearing it said "Listed 5 hours ago" on its
+    # own page). It counts only when the caller's limit is a day or more (trust_badge).
+    if _JUST_RE.search(details or ""):
+        return since_read
+    if trust_badge and _JUST_RE.search(title or ""):
         return since_read
     return None
 

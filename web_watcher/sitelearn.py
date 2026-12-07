@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from web_watcher import llm as _llm
 from web_watcher.browser import BrowserSession, NAV_TIMEOUT
 from web_watcher.monitor import (
     _EXTRACT_JS, _PRICE_RE, _looks_idlike, infer_listing_pattern,
@@ -38,7 +39,7 @@ from web_watcher.storage import site_key, upsert_site_profile, get_site_profile
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL     = "http://localhost:11434"
+OLLAMA_URL     = "http://127.0.0.1:11434"
 OLLAMA_TIMEOUT = 45.0
 
 # Query-param names that commonly carry a sort/order option.
@@ -406,6 +407,7 @@ def _polish_profile(model: str, url: str, profile: dict, raw_cards: list) -> dic
         ],
         "stream": False,
         "format": "json",
+        "options": {"num_ctx": _llm.LOCAL_NUM_CTX},
     }
     with httpx.Client(timeout=OLLAMA_TIMEOUT) as client:
         r = client.post(f"{OLLAMA_URL}/api/chat", json=payload)

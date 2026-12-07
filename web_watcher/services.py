@@ -37,7 +37,7 @@ def _anthropic_installed() -> bool:
         return False
 
 
-OLLAMA_URL     = "http://localhost:11434"
+OLLAMA_URL     = "http://127.0.0.1:11434"
 # How long the scheduled self-audit will wait for watching to go quiet before running anyway.
 # A continuous watch is busy nearly always, so an unbounded "wait for idle" means never.
 _REVIEW_BUSY_GRACE_S = 2 * 3600.0

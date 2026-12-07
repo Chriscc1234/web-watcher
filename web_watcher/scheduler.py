@@ -3423,9 +3423,10 @@ def _run_judgment(
     pages) plus the final page text and a user-defined judgment prompt to produce
     a structured found/summary/confidence verdict.
 
-    Uses the council model (mixtral by default) for better multi-step reasoning.
+    Uses the council model for better multi-step reasoning.
     """
     import httpx
+    from web_watcher import llm
     from web_watcher.reasoning import ReasoningResult
 
     if not scratchpad:
@@ -3437,7 +3438,7 @@ def _run_judgment(
             link=None,
         )
 
-    OLLAMA_URL     = "http://localhost:11434"
+    OLLAMA_URL     = "http://127.0.0.1:11434"
     OLLAMA_TIMEOUT = 90.0
 
     mem_text = "\n".join(f"  {k}: {v}" for k, v in scratchpad.items())
@@ -3480,6 +3481,7 @@ Be specific in the summary — include the key numbers and reasoning.
             ],
             "stream": False,
             "format": "json",
+            "options": {"num_ctx": llm.LOCAL_NUM_CTX},
         }
         with httpx.Client(timeout=OLLAMA_TIMEOUT) as client:
             r = client.post(f"{OLLAMA_URL}/api/chat", json=payload)

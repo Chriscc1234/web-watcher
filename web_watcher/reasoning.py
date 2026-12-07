@@ -32,7 +32,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_BASE    = "http://localhost:11434"
+OLLAMA_BASE    = "http://127.0.0.1:11434"
 OLLAMA_TIMEOUT = 120.0        # seconds; vision path can be slow
 MAX_TEXT_CHARS = 12_000       # conservative limit for 7B context windows
 
@@ -203,6 +203,8 @@ class Reasoner:
             "stream":   False,
             "format":   "json",   # constrains output to valid JSON syntax
         }
+        from web_watcher.llm import LOCAL_NUM_CTX
+        payload["options"] = {"num_ctx": LOCAL_NUM_CTX}     # never Ollama's 4,096 default
         if images:
             # A full-size screenshot can exceed Ollama's whole default context (4096) on its own
             # and 400 before the model reads anything — so shrink it and ask for a real window.

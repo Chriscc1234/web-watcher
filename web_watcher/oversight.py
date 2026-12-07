@@ -46,7 +46,12 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434"
+
+def _local_num_ctx() -> int:
+    from web_watcher.llm import LOCAL_NUM_CTX
+    return LOCAL_NUM_CTX
+
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 # How often the agent looks things over. Long enough to be calm (not chatty), short
 # enough to feel alive. Jittered slightly so it isn't perfectly clockwork.
@@ -419,6 +424,8 @@ class OversightAgent:
                      "content": f"{running} of {total} watches running. Facts: {facts}\nYour line:"},
                 ],
                 "stream": False,
+                # Same window as every other text call, or Ollama reloads the model.
+                "options": {"num_ctx": _local_num_ctx()},
             }
             with httpx.Client(timeout=20.0) as client:
                 r = client.post(f"{OLLAMA_URL}/api/chat", json=payload)

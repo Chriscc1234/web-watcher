@@ -44,7 +44,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_BASE = "http://localhost:11434"
+OLLAMA_BASE = "http://127.0.0.1:11434"
 
 # Process-wide serialization for LOCAL (Ollama) inference. One local GPU realistically does one
 # call at a time; several sweep threads each running vision + reasoning in parallel just thrash it
@@ -183,7 +183,7 @@ def chat(
       the hard ones reach cloud. A no-op when the role is already local.
     num_ctx: local-only context window override. Ollama defaults to a SMALL window (4096) and
       silently truncates anything longer, so any caller handing over a long document must say
-      how much it needs to be read. 0 = leave Ollama's default alone.
+      how much it needs to be read. 0 = LOCAL_NUM_CTX (never Ollama's 4,096 default).
     """
     if cfg is None:
         try:
@@ -263,6 +263,48 @@ def _anthropic_chat(system_text: str, user_messages: list[dict], model: str, key
 _MAX_IMAGE_EDGE = 1280      # px on the longest edge — plenty for reading a page
 _VISION_NUM_CTX = 8_192     # default window when images are present
 
+# THE WINDOW EVERY LOCAL TEXT CALL GETS unless the caller names another. This used to be
+# 'leave Ollama's default alone', and the default is 4,096 tokens: the Watcher's chat prompt
+# is ~10,000, so for months the model answered from the LAST 4,095 tokens of it, and after
+# the Ollama 0.40 update from the last 2,050 (measured 2026-12-06 in Ollama's own log:
+# 'truncating input prompt limit=2050 prompt=9790'). The rules at the top - whose watch is
+# whose, what to never claim - were the part thrown away. ONE value for every text caller
+# (it matches the agent's _AGENT_NUM_CTX) because Ollama reloads a model whenever the
+# window changes; mixed windows meant a reload between a sweep and a chat turn.
+# 16k on a 14B model is 11.9 GB on the GPU (measured), reading 10k tokens takes ~4 s.
+LOCAL_NUM_CTX = 16_384
+_CTX_WARN_AT = 0.85          # warn when a prompt needs more than this share of the window
+_CTX_WARN_EVERY_S = 600.0
+_ctx_warned_at: dict[str, float] = {}
+
+
+def _note_context_pressure(model: str, msgs: list, fed, num_ctx: int) -> None:
+    """Say so in OUR log when a prompt outgrew its window. Ollama truncates silently (a
+    line in its own server.log nobody reads), which is how this went unnoticed for months.
+    Two signals: the prompt's size estimate is near the window, or Ollama reports reading
+    far fewer tokens than were sent (it cuts an oversize prompt to about half the window)."""
+    try:
+        chars = sum(len(str(m.get("content") or "")) for m in msgs)
+        est = chars // 4                      # measured: ~3.9 chars per token on these prompts
+        fed = int(fed or 0)
+        cut = bool(fed) and est > 1_000 and fed < est * 0.6
+        if not cut and est < num_ctx * _CTX_WARN_AT:
+            return
+        now = time.monotonic()
+        if now - _ctx_warned_at.get(model, -1e9) < _CTX_WARN_EVERY_S:
+            return
+        _ctx_warned_at[model] = now
+        if cut:
+            log.warning("Local model %s was fed only %d of ~%d prompt tokens (window %d): "
+                        "Ollama dropped the START of the prompt, instructions first. Raise "
+                        "LOCAL_NUM_CTX or shorten the prompt.", model, fed, est, num_ctx)
+        else:
+            log.warning("Local prompt for %s is ~%d tokens against a %d-token window - "
+                        "close to the point where Ollama silently drops its start.",
+                        model, est, num_ctx)
+    except Exception:
+        pass
+
 
 def _shrink_image_b64(b64: str, max_edge: int = _MAX_IMAGE_EDGE) -> str:
     """Downscale an oversized base64 PNG. Returns the input unchanged if PIL is missing or the
@@ -301,16 +343,21 @@ def _ollama_chat(messages: list[dict], model: str, *, format_json: bool,
     # Ollama's DEFAULT context window is small (4096); a longer prompt is silently truncated
     # from the FRONT, so a big document read looks like it worked while the model only ever saw
     # the tail. Callers that hand over a lot of text (the chat reviewer) must state the window
-    # they need. Left unset for everyone else so existing behaviour is unchanged.
-    if num_ctx > 0:
-        payload["options"] = {"num_ctx": int(num_ctx)}
+    # they need. Everyone else gets LOCAL_NUM_CTX: 'left unset' meant 4,096, and that cut the
+    # chat's own instructions off (see LOCAL_NUM_CTX).
+    if num_ctx <= 0:
+        num_ctx = LOCAL_NUM_CTX
+    payload["options"] = {"num_ctx": int(num_ctx)}
     # Serialize on the shared GPU slot so this never runs a local inference at the same time as a
     # browsing agent's vision call — one local GPU does one call at a time; two at once just thrash
     # and time out. priority=True (a person is waiting on a reply) jumps ahead of sweep work.
     with gpu_slot(priority=priority), httpx.Client(timeout=timeout) as client:
         r = client.post(f"{base_url.rstrip('/')}/api/chat", json=payload)
         r.raise_for_status()
-        return r.json()["message"]["content"]
+        data = r.json()
+    if not images:                 # image tokens are not in the text estimate
+        _note_context_pressure(model, msgs, data.get("prompt_eval_count"), int(num_ctx))
+    return data["message"]["content"]
 
 
 # ---------------------------------------------------------------------------

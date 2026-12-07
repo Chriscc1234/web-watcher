@@ -356,7 +356,7 @@ def _step_find(page, spec: dict, cfg) -> dict:
             [{"role": "system", "content": _FIND_SYSTEM},
              {"role": "user", "content": f"QUESTION: {question}\n\nPAGE TEXT:\n{text}"}],
             role="drill", local_model=model, cfg=cfg, format_json=True,
-            timeout=300.0, num_ctx=8_192, force_local=True,
+            timeout=300.0, num_ctx=llm.LOCAL_NUM_CTX, force_local=True,
         )
         got = json.loads(raw)
     except Exception as exc:

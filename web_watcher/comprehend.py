@@ -31,7 +31,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 UNDERSTANDING_SCHEMA = {
     "site_kind":         "marketplace | classifieds | store | weather | news | forum | social | other",

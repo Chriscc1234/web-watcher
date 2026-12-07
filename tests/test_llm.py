@@ -179,7 +179,7 @@ def test_chat_falls_back_to_local_when_over_budget(monkeypatch):
 # "read all of this" call can quietly become "read the tail of this". Callers must be able to
 # state the window they need — and everyone else must keep Ollama's default untouched.
 
-def test_num_ctx_is_sent_only_when_asked_for(monkeypatch):
+def test_every_local_text_call_states_its_window(monkeypatch):
     sent = {}
 
     class _Resp:
@@ -198,7 +198,8 @@ def test_num_ctx_is_sent_only_when_asked_for(monkeypatch):
 
     llm._ollama_chat([{"role": "user", "content": "x"}], "m",
                      format_json=False, images=None, timeout=5.0)
-    assert "options" not in sent                      # default behaviour unchanged
+    # 'Unset' used to mean Ollama's 4,096 default, which cut the chat prompt to its tail.
+    assert sent["options"] == {"num_ctx": llm.LOCAL_NUM_CTX}
 
     llm._ollama_chat([{"role": "user", "content": "x"}], "m",
                      format_json=False, images=None, timeout=5.0, num_ctx=8192)

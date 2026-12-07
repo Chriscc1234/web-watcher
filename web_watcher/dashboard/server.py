@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from web_watcher.services import ServiceManager
 
 STATIC_DIR      = Path(__file__).parent / "static"
-OLLAMA_URL      = "http://localhost:11434"
+OLLAMA_URL      = "http://127.0.0.1:11434"
 _KNOWN_SERVICES = {"ollama", "server", "scheduler"}
 
 log = logging.getLogger(__name__)

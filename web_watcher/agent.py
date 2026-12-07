@@ -52,7 +52,7 @@ from web_watcher.monitor import (
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL      = "http://localhost:11434"
+OLLAMA_URL      = "http://127.0.0.1:11434"
 # A local turn is usually a few seconds, but under load — two browsers open, a vision scan and a
 # reasoning call fighting for the GPU — it can spike past 60s. That was killing whole sweeps
 # ("3 consecutive LLM errors — stopping"). Give the model real headroom before we call it dead.

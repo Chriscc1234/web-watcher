@@ -31,7 +31,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 # Preference order for the deep model when the user hasn't pinned one: a GENERAL reasoning
 # model (NOT the coder tune — coding models are the wrong tool for reading an ad and judging a

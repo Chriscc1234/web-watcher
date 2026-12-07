@@ -31,7 +31,7 @@ from web_watcher.storage import get_term_expansion, save_term_expansion
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://127.0.0.1:11434"
 _MAX_TERMS = 6
 
 # A "search term" that's really a LOCATION, DISTANCE or QUALIFIER fragment, not the item — the

@@ -45,7 +45,7 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 # When the app runs windowless (pythonw), a console child (nvidia-smi, powershell) gets a
 # brand-new visible console that flashes and steals focus on EVERY probe — the "window

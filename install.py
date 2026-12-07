@@ -50,7 +50,7 @@ ROOT = Path(__file__).parent.resolve()
 from web_watcher import paths
 CONFIG_PATH = paths.config_path()
 DATA_DIR    = paths.data_dir()
-OLLAMA_URL  = "http://localhost:11434"
+OLLAMA_URL  = "http://127.0.0.1:11434"
 
 # ---------------------------------------------------------------------------
 # ANSI colours (disabled on Windows without ANSI support)

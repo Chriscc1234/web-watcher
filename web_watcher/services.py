@@ -1309,7 +1309,7 @@ class ServiceManager:
             self._states["server"].status = Status.STARTING
             self._states["server"].error  = None
 
-        app    = create_app(self)
+        app    = create_app(self, remote_gate=True)
         config = uvicorn.Config(app, host="127.0.0.1", port=self.PORT,
                                 log_level="info", access_log=True)
         self._uvicorn_server = uvicorn.Server(config)

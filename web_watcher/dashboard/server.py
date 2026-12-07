@@ -552,8 +552,111 @@ a watch, say in plain words what it'll do and whether they need to press Start \
 The "message" field is what the user reads — make it sound human."""
 
 
-def create_app(manager: "ServiceManager") -> FastAPI:
+def _send_dashboard_link(cfg=None) -> bool:
+    """Send the owner a one-time sign-in link for the dashboard, to their OWN Telegram chat.
+    False when phone access is off, has no public address yet, or Telegram is not set up.
+    Link previews are disabled: a preview is the chat app fetching the link."""
+    from web_watcher import remote_access
+    link = remote_access.new_link()
+    if not link:
+        return False
+    try:
+        cfg = cfg or _load_cfg()
+        tg = cfg.notifications.telegram
+        token, chat = (tg.bot_token or "").strip(), str(tg.chat_id or "").strip()
+        if not token or not chat:
+            return False
+        text = ("\U0001f4f1 Web Watcher on your phone:\n" + link + "\n\n"
+                "Open it on your phone and press the button. The link works once and expires "
+                "in 15 minutes; after that the phone stays signed in. Say \"dashboard link\" "
+                "any time for a fresh one.")
+        r = httpx.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                       json={"chat_id": chat, "text": text, "disable_web_page_preview": True},
+                       timeout=15.0)
+        return bool((r.json() or {}).get("ok"))
+    except Exception as exc:
+        log.warning("could not send the dashboard link: %s", type(exc).__name__)
+        return False
+
+
+_DASHBOARD_LINK_RE = re.compile(
+    r"^\s*/?(?:(?:send|get|give)\s+(?:me\s+)?)?(?:the\s+|a\s+|my\s+)?(?:dashboard|phone)"
+    r"(?:\s+(?:link|access|url|app))?\s*(?:please)?\s*[.!?]?\s*$", re.I)
+
+
+def create_app(manager: "ServiceManager", remote_gate: bool = False) -> FastAPI:
     app = FastAPI(title="Web Watcher", docs_url=None, redoc_url=None)
+
+    if remote_gate:
+        # PHONE ACCESS. Everything that did not come straight from this PC needs a session
+        # obtained from a one-time link sent to the owner's Telegram. See remote_access.py.
+        from urllib.parse import parse_qs
+        from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+        from web_watcher import remote_access as _ra
+
+        @app.middleware("http")
+        async def _remote_gate_mw(request: Request, call_next):
+            client = request.client.host if request.client else ""
+            if _ra.is_local(client, request.headers):
+                return await call_next(request)
+            path = request.url.path
+            if not _ra.state().get("enabled"):
+                return PlainTextResponse("Phone access is turned off on this Web Watcher.",
+                                         status_code=403)
+            if request.method == "GET" and path in _ra.PUBLIC_PATHS:
+                return await call_next(request)
+            if request.method == "POST" and path == _ra.OPEN_PATH:
+                try:
+                    body = (await request.body()).decode("utf-8", "replace")[:400]
+                    token = (parse_qs(body).get("t") or [""])[0]
+                except Exception:
+                    token = ""
+                session = _ra.redeem(token)
+                if not session:
+                    return HTMLResponse(_ra.EXPIRED_HTML, status_code=401)
+                resp = RedirectResponse("/", status_code=303)
+                resp.set_cookie(_ra.COOKIE, session, max_age=_ra.SESSION_TTL_S,
+                                httponly=True, secure=True, samesite="lax")
+                return resp
+            if _ra.session_ok(request.cookies.get(_ra.COOKIE) or ""):
+                if path.startswith("/api/remote"):
+                    return JSONResponse({"detail": "Phone access is managed on the PC itself."},
+                                        status_code=403)
+                return await call_next(request)
+            token = request.query_params.get("t") or ""
+            if request.method == "GET" and path == "/" and token:
+                live = _ra.link_is_live(token)
+                return HTMLResponse(_ra.open_html(token) if live else _ra.EXPIRED_HTML,
+                                    status_code=200 if live else 401)
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "Not signed in. Ask Web Watcher for a new "
+                                               "dashboard link."}, status_code=401)
+            return HTMLResponse(_ra.SIGNED_OUT_HTML, status_code=401)
+
+    @app.get("/api/remote")
+    def remote_status():
+        from web_watcher import remote_access
+        return remote_access.state()
+
+    @app.post("/api/remote")
+    def remote_set(body: dict):
+        """Turn phone access on or off. Reachable only from this PC (the gate refuses it for
+        every remote request, signed in or not)."""
+        from web_watcher import remote_access
+        return remote_access.set_enabled(bool(body.get("enabled")))
+
+    @app.post("/api/remote/url")
+    def remote_url(body: dict):
+        """The tunnel launcher reports the public address it was given; the owner is sent a
+        one-time link to it."""
+        from web_watcher import remote_access
+        if not remote_access.set_url(str(body.get("url") or "")):
+            raise HTTPException(400, detail="phone access is off, or that is not an https address")
+        return {"ok": True, "sent": _send_dashboard_link()}
+
+    @app.post("/api/remote/link")
+    def remote_link():
+        return {"ok": True, "sent": _send_dashboard_link()}
 
     # ------------------------------------------------------------------
     # Health + status
@@ -1407,6 +1510,19 @@ def create_app(manager: "ServiceManager") -> FastAPI:
         # instant and can never be hallucinated. Scoped: everyone sees their own settings; the
         # owner also gets the server-wide block. See _render_settings.
         _latest = _latest_user_text(messages)
+        # "dashboard link" - the owner asks for a way into the dashboard from the phone.
+        if _is_admin_owner(owner, cfg) and _DASHBOARD_LINK_RE.match(_latest or ""):
+            sent = _send_dashboard_link(cfg)
+            result = {"message": ("Sent - it's a separate message in this chat. It works once, "
+                                  "for 15 minutes." if sent else
+                                  "Phone access isn't running right now. On the PC, start "
+                                  "\"Phone access\" in the web-watcher folder and I'll send "
+                                  "you the link as soon as it's up."),
+                      "watch_suggestion": None, "raw": None}
+            result["raw"] = result["message"]
+            _persist_chat_turn(messages, result, owner)
+            result.pop("raw", None)
+            return result
         if _is_settings_request(_latest):
             # html=True tells the Telegram bridge to send this with HTML parse mode — the block
             # is ours and fully escaped, so its <b>/<i> render as formatting, not literal tags.
@@ -1500,6 +1616,9 @@ def create_app(manager: "ServiceManager") -> FastAPI:
                     [result["watch_suggestion"]] if result.get("watch_suggestion") else [])
                 result["message"] = (_guest_card_message(_sugs) if _sugs else "") \
                     or _scrub_backend_talk(str(result["message"]))
+                # History keeps what was SENT. It kept the model's raw text, so the Chats tab
+                # showed (and the model re-read) words the person never received.
+                result["raw"] = result["message"]
         except Exception as exc:
             log.debug("guest scrub failed: %s", exc)
 

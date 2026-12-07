@@ -2,8 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Web Watcher</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0f1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Web Watcher">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <style>
 :root {
   --bg:      #0f1117; --surface: #1a1d27; --surface2: #22263a;
@@ -50,6 +57,26 @@ nav button.active{color:var(--blue);border-bottom-color:var(--blue)}
 .claude-row summary{cursor:pointer;color:var(--blue);font-size:12px}
 .claude-ab{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px;font-size:12px;color:var(--dim);white-space:pre-wrap}
 @media(max-width:640px){.claude-ab{grid-template-columns:1fr}}
+
+/* ---- phone ---- the page was laid out for one desktop window; below 760px it gets a
+   compact header, a tab bar you swipe sideways, tighter padding and tables that scroll
+   inside themselves instead of pushing the whole page wide. */
+@media(max-width:760px){
+  header{height:auto;min-height:48px;padding:8px 12px;padding-top:calc(8px + env(safe-area-inset-top));gap:10px;flex-wrap:wrap}
+  header h1{font-size:14px}
+  .hdr-time{display:none}
+  .hdr-shutdown{margin-left:auto}
+  nav{padding:0 4px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  nav::-webkit-scrollbar{display:none}
+  nav button{padding:12px 13px;flex:0 0 auto;white-space:nowrap;font-size:14px}
+  .tab-panel{padding:14px 12px calc(14px + env(safe-area-inset-bottom))}
+  .tab-panel table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+  .service-card{flex-direction:column;align-items:stretch!important;gap:12px!important;max-width:none!important}
+  .oversight{flex-direction:column}
+  .watcher-dock{right:8px!important;left:8px;width:auto!important;bottom:76px}
+  .modal{width:auto!important;max-width:calc(100vw - 20px)!important;padding:16px}
+  input,select,textarea,button{font-size:16px}   /* below 16px iOS zooms the page on focus */
+}
 section{margin-bottom:32px}
 section h2{font-size:11px;font-weight:600;letter-spacing:1.2px;text-transform:uppercase;color:var(--dim);margin-bottom:12px}
 

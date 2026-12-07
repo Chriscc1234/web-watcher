@@ -1443,6 +1443,48 @@ _EXPLORE_BACKLOG_PER_SWEEP = 4
 _DRIP_MIN_RATING = 4
 
 
+def _watch_max_age(watch):
+    """Minutes, when the watch's own words set an age limit ("listed within the last 60
+    minutes"); None when they do not."""
+    try:
+        from web_watcher import freshness
+        return freshness.max_age_minutes(
+            f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}")
+    except Exception:
+        return None
+
+
+def _minutes_since(iso):
+    """Minutes from an ISO time until now, or None when it cannot be read."""
+    try:
+        dt = datetime.fromisoformat(str(iso).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 60.0)
+    except Exception:
+        return None
+
+
+def _beyond_stated_radius(watch, listings: list) -> tuple:
+    """(near, far): listings split by the watch's OWN radius, measured from the town on the card.
+
+    Facebook does not hold a search to the radius asked for - a "within 50 miles of Burlington"
+    watch is shown Tacoma, Kent and Yelm - and every ad opened takes about 45 seconds. On the
+    morning of 2026-12-07 most of each check's reads went to ads that the alert step then
+    dropped as 58 to 106 miles away, while nearer ads waited unread until they were too old to
+    send. The measure is the same one the alert step uses, so nothing is lost that would have
+    been sent. A listing whose town cannot be placed counts as near."""
+    if not listings or not _watch_radius_miles(watch):
+        return list(listings), []
+    near, far = [], []
+    for l in listings:
+        try:
+            (far if _measured_facts(watch, l).get("too_far") else near).append(l)
+        except Exception:
+            near.append(l)
+    return near, far
+
+
 def _explore_matches(watch, cfg, db_path, page, stop_event=None) -> int:
     """Open and read matches this watch already found but never actually looked at.
 
@@ -1474,8 +1516,24 @@ def _explore_matches(watch, cfg, db_path, page, stop_event=None) -> int:
                    if not (r.get("details") or "").strip() and (r.get("url") or "")]
         if not pending:
             return 0
-        # Oldest-unread first, so the backlog actually drains instead of re-reading the head.
-        pending.reverse()
+        _limit = _watch_max_age(watch)
+        if _limit is not None:
+            # "Listed within the last 60 minutes": an ad first seen longer ago than that is too
+            # old whatever its page says, so it is not opened - and the newest are read first
+            # (rows arrive newest first), because a minute spent on an old ad ages a new one out.
+            pending = [r for r in pending
+                       if (_minutes_since(r.get("first_seen")) or 0.0) <= _limit]
+            _cards = {r["listing_key"]: Listing(key=r["listing_key"], url=r["url"],
+                                                title=r.get("title") or "") for r in pending}
+            _near, _far = _beyond_stated_radius(watch, list(_cards.values()))
+            _far_keys = {l.key for l in _far}
+            pending = [r for r in pending if r["listing_key"] not in _far_keys]
+            if not pending:
+                return 0
+        else:
+            # Oldest-unread first, so the backlog actually drains instead of re-reading the head.
+            pending.reverse()
+        _row_by_key = {r["listing_key"]: r for r in pending}
         batch = [Listing(key=r["listing_key"], url=r["url"],
                          title=r.get("title") or "", price=r.get("price_text") or "")
                  for r in pending[:_EXPLORE_BACKLOG_PER_SWEEP]]
@@ -1511,6 +1569,22 @@ def _explore_matches(watch, cfg, db_path, page, stop_event=None) -> int:
         if read:
             log.info("Continuous watch %r: filled in the ad details for %d earlier match(es)",
                      watch.name, read)
+        if read and _limit is not None:
+            # An age-limited watch cannot wait for the next check to offer what it just read:
+            # by then "listed 40 minutes ago" is over the hour. Same gates as any alert.
+            ready = []
+            for l in batch:
+                if not (getattr(l, "details", "") or "").strip():
+                    continue
+                r = _row_by_key.get(l.key) or {}
+                l.rating = r.get("rating")
+                l.judge_reason = r.get("judge_reason") or ""
+                if not (getattr(l, "image", "") or ""):
+                    l.image = r.get("image") or ""
+                ready.append(l)
+            if ready:
+                _alert_new_listings(watch, cfg, ready, datetime.now(timezone.utc).isoformat(),
+                                    db_path, stop_event=stop_event)
         return read
     except Exception as exc:
         log.debug("explore-matches pass failed for %r: %s", watch.name, exc)
@@ -1574,6 +1648,12 @@ def _drip_unalerted(watch, cfg, db_path, run_ts: str) -> int:
             l.rating = r.get("rating")
             l.judge_reason = r.get("judge_reason") or ""
             l.image = r.get("image") or ""
+            # Without the ad text the alert step could not measure its age, and an age-limited
+            # watch held it "until its ad has been read" for ever. "Listed 20 minutes ago" was
+            # true when the ad was read; first_seen is the earliest that can have been.
+            l.details = r.get("details") or ""
+            l.posted_at = r.get("posted_at") or ""
+            l._read_at = r.get("first_seen") or ""
             batch.append(l)
         log.info("Continuous watch %r: %d earlier match(es) never sent (%d more queued) — "
                  "pushing now (paced at %d/sweep)", watch.name, len(batch), extra, cap)
@@ -2164,6 +2244,15 @@ def _process_sweep_listings(
     kw_dropped = []
     if fresh:
         fresh, kw_dropped = _keyword_prefilter(fresh, watch)
+
+    # A watch that states its own radius does not open ads it can already measure as outside
+    # it. They are recorded as non-matches, exactly like the out-of-area drop above.
+    if fresh:
+        fresh, _far = _beyond_stated_radius(watch, fresh)
+        if _far:
+            log.info("Continuous watch %r: %d listing(s) are beyond its %s-mile radius - "
+                     "not opening them", watch.name, len(_far), _watch_radius_miles(watch))
+            geo_dropped = geo_dropped + _far
 
     # Deep-read the FRESH listings' ad pages so the judge can match on what's in the ad
     # (transmission, 4x4, mileage, condition), not just the card title. Only the agent
@@ -3050,6 +3139,7 @@ def _measured_facts(watch, l) -> dict:
         out["max_age"] = freshness.max_age_minutes(words)
         out["age"] = freshness.listing_age_minutes(
             getattr(l, "posted_at", "") or "", getattr(l, "details", "") or "", l.title or "",
+            read_at=getattr(l, "_read_at", "") or "",
             trust_badge=(out["max_age"] is None or out["max_age"] >= 1440))
         if out["max_age"] is not None:
             if out["age"] is None:
@@ -3256,7 +3346,8 @@ def _alert_new_listings(
             continue
         if _max_age is not None:
             _age = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
-                                                 getattr(l, "details", "") or "", l.title or "")
+                                                 getattr(l, "details", "") or "", l.title or "",
+                                                 read_at=getattr(l, "_read_at", "") or "")
             if _age is not None and _age > _max_age:
                 log.info("Not alerting %r - listed %s ago, older than this watch's %s limit",
                          (l.title or "")[:60], freshness.describe(_age),

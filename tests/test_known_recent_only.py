@@ -144,3 +144,81 @@ def test_a_listing_time_glued_to_the_price_is_still_read():
     assert age("1998 Acura rl$2,000Listed just now in Everett, WA") == 0
     assert age("Chevy Collector Cars$50 In stockListed in Mt Vernon, WA Door pickup") is None
     assert age("Never unlisted 3 days ago, always enlisted 2 hours ago") is None
+
+
+# -- v0.220: what he asked for is "under an hour old", so the reads go where that can be true --
+
+def _iso_ago(minutes):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+
+def test_reads_are_not_spent_on_ads_beyond_the_radius():
+    """Facebook showed Tacoma, Kent and Yelm to a "within 50 miles of Burlington" watch, and
+    most of each check's ~45-second reads went to them."""
+    cars = [_car("t", "Just listed $4,500 2005 Arctic fox Tacoma, WA"),
+            _car("m", "2009 Subaru outback Marysville, WA"),
+            _car("y", "2002 Subaru legacy Yelm, WA"),
+            _car("u", "2011 Ford ranger clean title"),                 # no town: cannot be placed
+            _car("b", "2007 Toyota corolla Burlington, WA")]
+    near, far = sch._beyond_stated_radius(_watch(), cars)
+    assert [l.key for l in far] == ["t", "y"] and [l.key for l in near] == ["m", "u", "b"]
+    # A watch that names no radius opens everything, as before.
+    no_radius = _watch(instruction="Find vehicles priced under $10,000 near Burlington, WA", urls=[])
+    near, far = sch._beyond_stated_radius(no_radius, cars)
+    assert len(near) == 5 and far == []
+
+
+def test_the_backlog_reads_only_ads_that_can_still_be_under_the_limit(monkeypatch, tmp_path):
+    """50 unread ads sat in the backlog, read four per check OLDEST first - on a watch that can
+    only ever send the newest."""
+    rows = [  # newest first, as the store returns them
+        dict(listing_key="new", url="https://x/new", title="2009 Subaru outback Marysville, WA",
+             price_text="$3,000", details="", first_seen=_iso_ago(8), rating=4, judge_reason="ok"),
+        dict(listing_key="far", url="https://x/far", title="2012 Ford Focus Tacoma, WA",
+             price_text="$2,000", details="", first_seen=_iso_ago(9), rating=4, judge_reason="ok"),
+        dict(listing_key="old", url="https://x/old", title="2001 Honda civic Mount Vernon, WA",
+             price_text="$1,500", details="", first_seen=_iso_ago(300), rating=4, judge_reason="ok"),
+    ]
+    monkeypatch.setattr("web_watcher.storage.query_listings", lambda **k: rows)
+    monkeypatch.setattr(sch, "_wants_deep_read", lambda w: True)
+    monkeypatch.setattr(sch, "_drip_unalerted", lambda *a, **k: 0)
+    monkeypatch.setattr(sch, "upsert_listing", lambda *a, **k: None)
+    opened, offered = [], []
+
+    def read(page, batch, stop_event=None):
+        for l in batch:
+            opened.append(l.key)
+            l.details = "2009 Subaru outback$3,000Listed 20 minutes ago in Marysville, WA"
+    monkeypatch.setattr(sch, "_capture_listing_bodies", read)
+    monkeypatch.setattr(sch, "_alert_new_listings",
+                        lambda w, c, ls, ts, db=None, stop_event=None: offered.extend(ls) or len(ls))
+    assert sch._explore_matches(_watch(), NS(notifications=NS()), tmp_path, object()) == 1
+    assert opened == ["new"]                       # not the Tacoma ad, not the five-hour-old one
+    # ...and it is offered at once, with the rating it was given, not held for the next check.
+    assert [l.key for l in offered] == ["new"] and offered[0].rating == 4
+
+    # A watch with no age limit still drains its backlog oldest first and alerts by the drip.
+    opened.clear(); offered.clear()
+    plain = _watch(instruction="Find vehicles priced under $10,000 within 50 miles of Burlington, WA")
+    sch._explore_matches(plain, NS(notifications=NS()), tmp_path, object())
+    assert opened[0] == "old" and offered == []
+
+
+def test_a_match_read_after_its_first_check_can_still_be_sent(monkeypatch, tmp_path):
+    """Queued matches reached the alert step with no ad text, so an age-limited watch held
+    every one "until its ad has been read" for ever."""
+    sent, seen, retired = _wire(monkeypatch)
+    body = "2009 Subaru outback$3,000Listed 12 minutes ago in Marysville, WA"
+    rows = [
+        dict(listing_key="ok", url="https://x/ok", title="2009 Subaru outback Marysville, WA",
+             price_text="$3,000", details=body, first_seen=_iso_ago(10), rating=4, judge_reason=""),
+        # Said "12 minutes ago" when read, but that was 55 minutes back: over the hour now.
+        dict(listing_key="stale", url="https://x/stale", title="2008 Subaru forester Marysville, WA",
+             price_text="$3,500", details=body, first_seen=_iso_ago(55), rating=4, judge_reason=""),
+    ]
+    monkeypatch.setattr("web_watcher.storage.unalerted_matches", lambda *a, **k: rows)
+    n = sch._drip_unalerted(_watch(), NS(notifications=NS()), tmp_path, "2026-12-07T17:00:00")
+    assert n == 1 and len(sent) == 1 and "Subaru outback" in sent[0]
+    assert "(listed 22 minutes ago)" in sent[0]
+    assert "stale" in retired

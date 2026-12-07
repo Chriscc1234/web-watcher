@@ -2538,6 +2538,30 @@ def _goal_states_a_number(instruction: str, kind: str) -> bool:
     return True
 
 
+_GOAL_PRICE_RE = re.compile(
+    r"[$\u20ac\u00a3]\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?"
+    r"|\b(?:under|below|less\s+than|up\s+to|max(?:imum)?(?:\s+price)?(?:\s+of)?|over|above|"
+    r"more\s+than|at\s+least|min(?:imum)?(?:\s+price)?(?:\s+of)?|budget(?:\s+of)?)\s+"
+    r"[$\u20ac\u00a3]?\s?(\d[\d,]*(?:\.\d+)?)\s?(k\b)?(?!\s*(?:mi\b|miles?\b|km\b|min|hours?|days?))"
+    r"|\b(\d[\d,]*(?:\.\d+)?)\s?(k|grand|dollars?)\b", re.I)
+
+
+def _goal_price_numbers(instruction: str) -> set:
+    """Every price the goal states, as whole numbers: "$10,000" and "under 10k" are 10000."""
+    found = set()
+    for m in _GOAL_PRICE_RE.finditer(instruction or ""):
+        num = m.group(1) or m.group(3) or m.group(5)
+        unit = (m.group(2) or m.group(4) or m.group(6) or "").lower()
+        try:
+            n = float(num.replace(",", ""))
+        except Exception:
+            continue
+        if unit in ("k", "grand"):
+            n *= 1000
+        found.add(int(round(n)))
+    return found
+
+
 def _is_bare_location(text: str) -> bool:
     """True when `text` is a bare PLACE string — 'Anacortes WA', 'Seattle, WA', '98221' —
     and nothing else. Deliberately narrow: only shapes nobody ever types as a product search.
@@ -2583,6 +2607,19 @@ def _invented_filter_value(label: str, text: str, instruction: str) -> str:
     if not value or not re.fullmatch(r"\d[\d.]*", value):
         return ""                      # not a bare number — a keyword search, leave it alone
     lab = label or ""
+    # A price box gets a price THE GOAL STATES, not just any number once the goal has a price.
+    # Watched on Facebook, 2026-12-07: the goal said "under $10,000 within 50 miles" and the
+    # agent typed 50 into the maximum-price box (and into the minimum on other checks). The
+    # search became "cars up to $50" and a whole check was spent reading toy cars.
+    if _PRICE_FIELD_RE.search(lab) and not _MILES_FIELD_RE.search(lab) \
+            and not _YEAR_FIELD_RE.search(lab):
+        _prices = _goal_price_numbers(instruction)
+        try:
+            _typed = int(round(float(value)))
+        except Exception:
+            _typed = None
+        if _prices and _typed is not None and _typed not in _prices:
+            return f"a price of {value}"
     for kind, rx, human in (("price", _PRICE_FIELD_RE, "a price limit"),
                             ("year",  _YEAR_FIELD_RE,  "a year limit"),
                             ("miles", _MILES_FIELD_RE, "a mileage or distance limit")):

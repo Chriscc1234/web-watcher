@@ -95,3 +95,41 @@ def test_only_a_watch_that_asked_for_newest_gets_it():
     plain = N.build_search_request("https://www.facebook.com/marketplace/search?query=cars",
                                    "Find vehicles under $10,000 near Burlington, WA")
     assert not N.wants_newest_first(plain)
+
+
+def test_a_price_box_only_gets_a_price_the_goal_states():
+    """The agent typed 50 (the miles) into Facebook's maximum-price box: "cars up to $50" spent
+    a whole check reading toy cars."""
+    from web_watcher.agent import _invented_filter_value as bad, _goal_price_numbers as prices
+    goal = ("Find vehicles priced under $10,000 within 50 miles of Burlington, WA, listed "
+            "within the last 60 minutes, sorted by date listed, newest first")
+    assert prices(goal) == {10000}
+    assert bad("Max", "50", goal) and bad("Min", "50", goal) and bad("Maximum price", "60", goal)
+    assert bad("Max", "10000", goal) == "" and bad("Max", "10,000", goal) == ""
+    assert bad("Max", "$10,000", goal) == ""
+    # Other ways a goal states money.
+    assert prices("boats between $2,000 and $8,000") == {2000, 8000}
+    assert prices("a truck under 15k near Seattle") == {15000}
+    assert prices("anything up to 500 dollars") == {500}
+    assert prices("sailboats within 100 miles, no older than 3 days") == set()
+    # A keyword is never a filter value, and a goal with no price keeps the older rule.
+    assert bad("Search Marketplace", "cars", goal) == ""
+    assert bad("Max", "13000", "MacGregor sailboats near Anacortes")
+
+
+def test_a_page_carrying_someone_elses_filter_is_not_refreshed_in_place():
+    """...?maxPrice=50&query=cars has the right keyword and the wrong search."""
+    from types import SimpleNamespace as NS
+    import web_watcher.scheduler as sch
+    req = NS(terms="cars", price_max=10000, price_min=None)
+    home = "https://www.facebook.com/marketplace/"
+    base = "https://www.facebook.com/marketplace/105999576097040/search?sortBy=creation_time_descend&query=cars&exact=false"
+    showing = lambda url: sch._showing_our_results(NS(url=url), req, home)
+    assert showing(base) is True
+    assert showing(base + "&maxPrice=10000") is True
+    assert showing(base + "&maxPrice=50") is False
+    assert showing(base + "&minPrice=50") is False
+    assert showing(base + "&daysSinceListed=1") is False
+    # craigslist spells it with an underscore; a matching cap is still this watch's own page.
+    cl = "https://skagit.craigslist.org/search/cta?max_price=10000&query=cars"
+    assert sch._showing_our_results(NS(url=cl), req, "https://skagit.craigslist.org/search/cta") is True

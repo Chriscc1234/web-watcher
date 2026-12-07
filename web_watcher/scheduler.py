@@ -1213,6 +1213,25 @@ def _showing_our_results(page, req, section: str = "") -> bool:
         want = (s.path or "/").rstrip("/")
         if want and not (u.path or "").startswith(want):
             return False
+    # A FILTER THIS WATCH NEVER ASKED FOR means these are not its results, however right the
+    # keywords look. Seen on Facebook, 2026-12-07: the agent typed 50 into the maximum-price
+    # box, the address became ...?maxPrice=50&query=cars, and "refresh in place" would have
+    # kept every later check on cars-up-to-$50 (toys). Going back and searching again clears it.
+    from urllib.parse import parse_qsl
+
+    def _num(v):
+        d = "".join(ch for ch in str(v) if ch.isdigit())
+        return int(d) if d else None
+    for k, v in parse_qsl(u.query or "", keep_blank_values=True):
+        kl = k.lower().replace("_", "")
+        if kl in ("maxprice", "pricemax"):
+            if getattr(req, "price_max", None) is None or _num(v) != int(req.price_max):
+                return False
+        elif kl in ("minprice", "pricemin"):
+            if getattr(req, "price_min", None) is None or _num(v) != int(req.price_min):
+                return False
+        elif kl == "dayssincelisted":
+            return False
     haystack = unquote_plus(f"{u.path}?{u.query}").lower()
     return all(t.lower() in haystack for t in req.terms.split() if t)
 

@@ -64,6 +64,10 @@ def log_lines(since: datetime):
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")   # alerts carry emoji
+    except Exception:
+        pass
     hours = float(sys.argv[1]) if len(sys.argv) > 1 else 4.0
     now = datetime.now()
     since = now - timedelta(hours=hours)
@@ -174,10 +178,21 @@ def main() -> int:
     print(f"\nCHAT: {len(chats)} message(s) from people")
     for t, cid, who, text in chats[-8:]:
         print(f"    {t:%m-%d %H:%M} {who or cid}: {text}")
-    for cid in sorted({c[1] for c in chats}):
+    people = {c[1] for c in chats} | {str(w.get("owner")) for w in watches if w.get("owner")}
+    for cid in sorted(people):
         hist = api(f"/api/oversight/chat/history?owner={cid}")
         if not isinstance(hist, list):
             continue
+        window = [m for m in hist if (m.get("ts") or 0) >= since.timestamp()]
+        if window:
+            n_alerts = sum(1 for m in window if m.get("alert"))
+            print(f"  conversation with {cid} - {n_alerts} alert(s) sent to them in this window:")
+            for m in window:
+                who = ("ALERT" if m.get("alert") else "THEY SAID" if m.get("role") == "user"
+                       else "SENT BY ADMIN" if m.get("admin") else "BOT SAID")
+                text = str(m.get("content") or "").replace(chr(10), " / ")
+                print(f"    {datetime.fromtimestamp(m.get('ts') or 0):%m-%d %H:%M} {who}: "
+                      + text[:150 if m.get("alert") else 340])
         for m in hist[-12:]:
             if m.get("role") != "assistant" or m.get("alert") or m.get("admin"):
                 continue

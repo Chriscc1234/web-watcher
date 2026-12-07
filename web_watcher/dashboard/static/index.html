@@ -3668,10 +3668,15 @@ async function connectFacebook() {
         if (s.status === 'waiting_for_login') {
           status.textContent = 'Waiting — log in, then close the browser window.';
         } else if (s.status === 'done') {
-          status.textContent = '✓ Connected. Watches using the login profile will reuse this session.';
-          status.style.color = 'var(--green)';
           btn.disabled = false;
           clearInterval(_fbPoll); _fbPoll = null;
+          // 'done' only means the window closed. Say Connected only if a login was saved.
+          if (s.session && s.session.connected === false) {
+            status.textContent = 'The window closed, but no Facebook login was saved — press Connect Facebook again and finish logging in.';
+            status.style.color = 'var(--red)';
+          } else {
+            refreshFacebookStatus();
+          }
         } else if (s.status === 'error') {
           status.textContent = '✗ Connection failed — see logs. Make sure no watch is using the profile.';
           status.style.color = 'var(--red)';
@@ -3685,6 +3690,33 @@ async function connectFacebook() {
     btn.disabled = false;
   }
 }
+
+// What the app actually has saved, not what the last button press implied. The old label
+// lived only in this page: any restart or reload blanked it, so nobody could tell whether
+// Facebook was still connected.
+async function refreshFacebookStatus() {
+  const status = document.getElementById('fb-connect-status');
+  if (!status || _fbPoll) return;
+  try {
+    const s = await api('/api/connect/facebook');
+    const sess = s.session || {};
+    if (s.halted) {
+      status.textContent = '⚠ Facebook watching is paused after a security check — see the banner to resume.';
+      status.style.color = 'var(--red)';
+    } else if (sess.connected) {
+      const when = sess.saved_at
+        ? new Date(sess.saved_at).toLocaleString([], {dateStyle:'medium', timeStyle:'short'}) : '';
+      status.textContent = '✓ Connected' + (when ? ' — signed in ' + when : '')
+        + '. Watches using the login profile reuse this session.';
+      status.style.color = 'var(--green)';
+    } else if (sess.connected === false) {
+      status.textContent = 'Not connected — press Connect Facebook and log in.';
+      status.style.color = 'var(--dim)';
+    }
+  } catch(_) {}
+}
+refreshFacebookStatus();
+setInterval(refreshFacebookStatus, 5 * 60 * 1000);
 
 // ============================================================ POLLING
 pollServices();

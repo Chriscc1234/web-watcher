@@ -270,6 +270,75 @@ _READONLY_ALLOW_RE = re.compile(
 )
 
 
+def session_state(profile_dir=None) -> dict:
+    """Is a Facebook login saved in the app's browser profile?
+
+    Answered OFFLINE from the profile's cookie store: the NAMES and dates of Facebook's two
+    login cookies (c_user + xs). Values are encrypted by Chrome and never read, and nothing
+    visits Facebook - a status check must never be one more automated hit on the account.
+    This is what the Settings card shows; its old label lived only in the page, so "done"
+    meant the login window had closed (not that anyone logged in) and every restart blanked it.
+
+    Returns {"connected": True | False | None, "saved_at": iso | None, "expires_at": iso | None,
+    "detail": str}. None = could not tell right now (Chrome holds the store while a Facebook
+    watch is sweeping); the last known answer is returned with it when there is one."""
+    import shutil
+    import sqlite3
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+
+    def _when(us):
+        if not us:
+            return None
+        return (datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(us))).isoformat()
+
+    try:
+        if profile_dir:
+            base = Path(profile_dir)
+        else:
+            from web_watcher import paths
+            base = Path(paths.profile_dir())
+        store = next((p for p in (base / "Default" / "Network" / "Cookies",
+                                  base / "Default" / "Cookies") if p.exists()), None)
+        if store is None:
+            return {"connected": False, "saved_at": None, "expires_at": None,
+                    "detail": "no saved browser session yet"}
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / "Cookies"
+            shutil.copy2(store, copy)             # never open Chrome's own file
+            con = sqlite3.connect(str(copy))
+            try:
+                rows = con.execute(
+                    "SELECT name, expires_utc, last_update_utc FROM cookies "
+                    "WHERE host_key LIKE '%facebook.com' AND name IN ('c_user', 'xs')").fetchall()
+            finally:
+                con.close()
+        now_us = int((datetime.now(timezone.utc)
+                      - datetime(1601, 1, 1, tzinfo=timezone.utc)).total_seconds() * 1_000_000)
+        live = {name: (exp, upd) for name, exp, upd in rows if not exp or int(exp) > now_us}
+        if {"c_user", "xs"} <= set(live):
+            state = {"connected": True, "saved_at": _when(live["xs"][1]),
+                     "expires_at": _when(min(int(v[0]) for v in live.values() if v[0]) if
+                                         any(v[0] for v in live.values()) else 0),
+                     "detail": "login saved in the app's browser profile"}
+        else:
+            state = {"connected": False, "saved_at": None, "expires_at": None,
+                     "detail": ("the saved Facebook login has expired" if rows
+                                else "no Facebook login is saved")}
+        _SESSION_CACHE.clear()
+        _SESSION_CACHE.update(state)
+        return state
+    except Exception as exc:
+        log.debug("facebook session_state unreadable: %s", exc)
+        if _SESSION_CACHE:
+            return {**_SESSION_CACHE, "detail": "last known (the browser profile is in use)"}
+        return {"connected": None, "saved_at": None, "expires_at": None,
+                "detail": "could not read the browser profile right now"}
+
+
+_SESSION_CACHE: dict = {}
+
+
 def is_mutating_action(label: str) -> bool:
     """True if a control with this visible label would CHANGE something rather than just show it.
 

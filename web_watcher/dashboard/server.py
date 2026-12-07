@@ -1168,7 +1168,18 @@ def create_app(manager: "ServiceManager") -> FastAPI:
 
     @app.get("/api/connect/facebook")
     def connect_facebook_status():
-        return {"status": manager.fb_connect_status()}
+        # "status" is only the Connect button's progress. "session" is the truth that
+        # outlives a restart: is a Facebook login actually saved in the browser profile?
+        from web_watcher import fb_safety
+        try:
+            session = fb_safety.session_state(_load_cfg().browser.profile_dir)
+        except Exception:
+            session = {"connected": None, "saved_at": None, "expires_at": None, "detail": ""}
+        try:
+            halted = bool(fb_safety.is_halted())
+        except Exception:
+            halted = False
+        return {"status": manager.fb_connect_status(), "session": session, "halted": halted}
 
     # ------------------------------------------------------------------
     # History + schedule

@@ -1522,6 +1522,31 @@ def _drip_unalerted(watch, cfg, db_path, run_ts: str) -> int:
         # indistinguishable from "that's everything".
         rows_all = unalerted_matches(watch.id or watch.name, min_rating=floor,
                                      limit=cap + 100, db_path=db_path)
+        # A watch that asks for listings "within the last 60 minutes" must not have week-old
+        # finds drip out of its backlog. Too-old rows are retired from the queue, not sent.
+        try:
+            from web_watcher import freshness
+            from web_watcher.storage import mark_alerted
+            _limit = freshness.max_age_minutes(
+                f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}")
+            if _limit is not None:
+                _fresh_rows, _retired = [], 0
+                for r in rows_all:
+                    _age = freshness.listing_age_minutes(
+                        "", r.get("details") or "", r.get("title") or "",
+                        read_at=r.get("first_seen") or "")
+                    if _age is not None and _age > _limit:
+                        mark_alerted(watch.id or watch.name, r["listing_key"], db_path=db_path)
+                        _retired += 1
+                    else:
+                        _fresh_rows.append(r)
+                if _retired:
+                    log.info("Continuous watch %r: %d queued match(es) are older than its %s "
+                             "limit - not sending them", watch.name, _retired,
+                             freshness.describe(_limit))
+                rows_all = _fresh_rows
+        except Exception as exc:
+            log.debug("freshness check on the backlog skipped for %r: %s", watch.name, exc)
         rows, extra = rows_all[:cap], max(0, len(rows_all) - cap)
         if not rows:
             return 0
@@ -2962,10 +2987,35 @@ def _alert_new_listings(
 
     _stars = lambda r: ("★" * r + "☆" * (5 - r)) if r else ""
 
+    # THE AGE LIMIT, if the watch's own words set one ("listed within the last 60 minutes").
+    # It used to live only in the instruction text: a user asked for it after being sent two
+    # month-old cars, and nothing compared a date. Unknown age is never treated as old.
+    _max_age = None
+    try:
+        from web_watcher import freshness
+        _max_age = freshness.max_age_minutes(
+            f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}")
+    except Exception:
+        _max_age = None
+
     for _i, l in enumerate(head):
         if stop_event is not None and stop_event.is_set():
             _hold_for_restart(watch, head[_i:] + extra, run_ts, db_path)
             return sent
+        if _max_age is not None:
+            _age = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
+                                                 getattr(l, "details", "") or "", l.title or "")
+            if _age is not None and _age > _max_age:
+                log.info("Not alerting %r - listed %s ago, older than this watch's %s limit",
+                         (l.title or "")[:60], freshness.describe(_age),
+                         freshness.describe(_max_age))
+                _mark_seen(l)
+                try:
+                    from web_watcher.storage import mark_alerted as _retire
+                    _retire(watch.id or watch.name, l.key, db_path=db_path)   # out of the backlog
+                except Exception:
+                    pass
+                continue
         # Keep the summary RAW here — each notification channel escapes for its own format
         # (email HTML, Telegram HTML). Pre-escaping here caused Telegram to double-escape.
         title = l.title or "(listing)"

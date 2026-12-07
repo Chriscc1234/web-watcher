@@ -151,3 +151,72 @@ def test_a_confirmed_new_watch_is_started(monkeypatch):
     assert posts[1] == ("http://127.0.0.1:1/api/watches/Burlington%20Vehicles/action",
                         {"action": "start"})
     assert "hunting now" in out and "say" not in out.lower()      # no "say start the ... watch"
+
+
+# ── "limit alerts to vehicles listed within 60 minutes" ─────────────────────────────────
+
+def test_the_age_limit_is_read_from_the_watchs_own_words():
+    from web_watcher import freshness as F
+    assert F.max_age_minutes("Find vehicles priced under $10,000 within 50 miles of Burlington, "
+                             "WA, listed within the last 60 minutes, sorted newest first") == 60
+    assert F.max_age_minutes("posted in the past 2 hours") == 120
+    assert F.max_age_minutes("no older than 3 days") == 3 * 1440
+    assert F.max_age_minutes("new listings from today") == 1440
+    # A distance or a price is not an age, and most watches set no limit at all.
+    assert F.max_age_minutes("vehicles under $10,000 within 50 miles of Burlington, WA") is None
+    assert F.max_age_minutes("MacGregor sailboats near Anacortes") is None
+
+
+def test_a_listings_age_is_read_from_the_page_or_its_date():
+    from datetime import datetime, timedelta, timezone
+    from web_watcher import freshness as F
+    now = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
+    fb = "2006 Subaru Forester\nListed 7 weeks ago in Burlington, WASend seller a message"
+    assert F.listing_age_minutes(details=fb, now=now) == 7 * 10080
+    assert F.listing_age_minutes(details="Listed an hour ago in Mount Vernon, WA", now=now) == 60
+    assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now) == 0
+    assert F.listing_age_minutes(posted_at=(now - timedelta(minutes=45)).isoformat(), now=now) == 45
+    assert F.listing_age_minutes(details="Runs great, clean title.", now=now) is None   # unknown
+    # Read three hours ago as "20 minutes old": it is 200 minutes old now.
+    read = (now - timedelta(hours=3)).isoformat()
+    assert F.listing_age_minutes(details="Listed 20 minutes ago", now=now, read_at=read) == 200
+    assert F.describe(7 * 10080) == "7 weeks" and F.describe(49) == "49 minutes"
+
+
+def test_a_listing_older_than_the_limit_is_never_alerted(monkeypatch, tmp_path):
+    """The two cars he was sent: 'Both of those were posted a month ago.'"""
+    from types import SimpleNamespace as NS
+    import web_watcher.scheduler as sch
+    watch = NS(name="Burlington Vehicles Under $10k", id="w1", continuous_max_alerts=8,
+               instruction="Find vehicles under $10,000, listed within the last 60 minutes",
+               judgment_prompt="", notify=NS(telegram=True, email=False),
+               owner="222", shared_with=[], urls=["https://x"])
+    old = sch.Listing(key="fb:1", url="https://x/1", title="$3,500 2006 Subaru forester", price="$3,500")
+    old.details = "Listed 7 weeks ago in Burlington, WA"
+    new = sch.Listing(key="fb:2", url="https://x/2", title="$4,200 2009 Honda Fit", price="$4,200")
+    new.details = "Listed 12 minutes ago in Burlington, WA"
+    unknown = sch.Listing(key="fb:3", url="https://x/3", title="$6,000 2010 Mazda3", price="$6,000")
+    unknown.details = "Clean title, runs great."
+    sent, retired = [], []
+    monkeypatch.setattr(sch, "send_notifications",
+                        lambda payload, *a, **k: sent.append(payload.result.link))
+    monkeypatch.setattr(sch, "save_seen_listing", lambda *a, **k: None)
+    monkeypatch.setattr(sch, "_boundary_vet", lambda *a: None)
+    monkeypatch.setattr(sch.time, "sleep", lambda s: None)
+    monkeypatch.setattr("web_watcher.storage.mark_alerted",
+                        lambda wid, key, db_path=None: retired.append(key))
+    n = sch._alert_new_listings(watch, NS(notifications=NS()), [old, new, unknown],
+                                "2026-12-06T18:30:00", tmp_path)
+    assert n == 2 and sent == ["https://x/2", "https://x/3"]   # unknown age is not "old"
+    assert "fb:1" in retired                                    # ...and it leaves the backlog
+
+    watch.instruction = "Find vehicles under $10,000"           # no limit asked for: all three go
+    sent.clear()
+    assert sch._alert_new_listings(watch, NS(notifications=NS()), [old, new, unknown],
+                                   "2026-12-06T18:30:00", tmp_path) == 3
+
+
+def test_recency_words_are_not_search_keywords():
+    assert T.clean_term("recently listed cars") == "cars"
+    assert T.clean_term("new listings cars") == "cars"
+    assert T.clean_term("new tires") == "new tires"            # 'new' alone is part of the item

@@ -512,7 +512,7 @@ def unalerted_matches(watch_id: str, min_rating: int = 4, limit: int = 50,
             rows = conn.execute(
                 """
                 SELECT o.listing_key, o.rating, o.judge_reason, l.url, l.title, l.price_text,
-                       l.image, l.details
+                       l.image, l.details, o.first_seen
                   FROM observations o JOIN listings l ON l.listing_key = o.listing_key
                  WHERE o.watch_id = ? AND o.matched = 1
                    AND COALESCE(o.excluded, 0) = 0 AND COALESCE(o.alerted, 0) = 0

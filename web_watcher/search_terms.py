@@ -107,11 +107,20 @@ _PRICE_FRAGMENT_RE = re.compile(
     re.I)
 
 
+# How RECENT is not a keyword either: "recently listed cars", "new listings cars".
+_RECENCY_FRAGMENT_RE = re.compile(
+    r"\b(?:recently|newly|just|freshly)\s+(?:listed|posted|added)\b|"
+    r"\b(?:new|newest|latest|recent|fresh)\s+(?:listings?|posts?|ads?|arrivals?)\b|"
+    r"\b(?:listed|posted)\s+(?:today|recently)\b|\bnewest\s+first\b",
+    re.I)
+
+
 def clean_term(term: str) -> str:
     """The ITEM part of a search term: prices and 'Town ST' place names removed. '' when
     nothing is left ("burlington wa"). A town is only treated as a place when its STATE
     follows it - a bare town-like word may be a brand ("Catalina", "Aurora")."""
     t = _PRICE_FRAGMENT_RE.sub(" ", term or "")
+    t = _RECENCY_FRAGMENT_RE.sub(" ", t)
     words = re.sub(r"\s+", " ", t).strip(" ,-").split()
     try:
         from web_watcher.cl_geo import place_latlon_in_state, _US_STATES, _STATE_NAME_TO_ABBR
@@ -191,8 +200,9 @@ literally, so:
 - Do NOT include words that match the WRONG thing (e.g. for "sports car" avoid bare
   "sport", which matches "Sport Utility"/SUVs).
 - Keep each term short (1-3 words), the way a person types into a search box.
-- A term names the THING only. NEVER put a place name, a price, a distance or a sort order
-  in a term - those are set separately (never "seattle cars", "cars <10000", "cars newest").
+- A term names the THING only. NEVER put a place name, a price, a distance, a sort order or
+  how recent it is in a term - those are set separately (never "seattle cars", "cars <10000",
+  "cars newest", "recently listed cars").
 
 The items named above are EXAMPLES of the technique only. Expand ONLY the request you are
 given — never emit a term for an example item unless it genuinely matches that request.

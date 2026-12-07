@@ -1056,6 +1056,10 @@ class ServiceManager:
                     log.debug("chat review: someone chatted %.0f min ago - waiting for quiet",
                               _llm.seconds_since_chat() / 60)
                     continue
+                if not os.environ.get("PYTEST_CURRENT_TEST") and \
+                        _llm.foreign_models(_llm.own_local_models(cfg)):
+                    log.debug("chat review: another program is using Ollama - waiting")
+                    continue
                 busy = self.orchestrator_running() or bool(
                     self._scheduler and self._scheduler.running_continuous())
                 overdue_by = (time.time() - last - every) if last else every

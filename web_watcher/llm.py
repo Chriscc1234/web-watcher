@@ -101,6 +101,115 @@ def gpu_slot(priority: bool = False):
     with GPU_LOCK:
         yield
 
+# ---------------------------------------------------------------------------
+# Sharing the graphics card with everything else on this PC
+# ---------------------------------------------------------------------------
+# One card, one Ollama, one request at a time - and other projects use it too. Ollama keeps a
+# model loaded for 5 minutes after each use by default; a watch that checks every 5 minutes
+# therefore never let go of its 12 GB, and every other program had to push it out and was
+# pushed out in turn (11 loads of our model against 5 each of another project's two models in
+# one hour). So: let go quickly, and look before starting a long background job.
+LOCAL_KEEP_ALIVE = "60s"            # a reload costs ~2-3 s here; holding 12 GB idle costs others
+_COURTESY_POLL_S = 15.0
+_COURTESY_QUIET_S = 60.0            # another program's model, untouched this long = idle
+_COURTESY_MAX_S = 600.0             # never delay a check longer than this for another model
+_OTHER_PROGRAM_MB = 5_000           # non-Ollama use of the card above this = a game, Whisper...
+_OTHER_PROGRAM_MAX_S = 1_200.0
+
+
+def own_local_models(cfg) -> set:
+    """The local models THIS app loads; anything else seen in Ollama belongs to someone else."""
+    names = set()
+    try:
+        m = cfg.models
+        for n in (m.text_model, m.vision_model, m.council_model, m.inspect_model):
+            if n:
+                names.add(str(n))
+    except Exception:
+        pass
+    names |= {"qwen3:14b", "qwen2.5:72b"}          # Deep Inspect / self-audit picks
+    return {n[:-7] if n.endswith(":latest") else n for n in names}
+
+
+def foreign_models(own, base_url: str = OLLAMA_BASE) -> dict:
+    """{model name: expires_at} for models loaded in Ollama that are not ours. {} on any error."""
+    try:
+        with httpx.Client(timeout=4.0) as client:
+            models = client.get(f"{base_url.rstrip('/')}/api/ps").json().get("models") or []
+    except Exception:
+        return {}
+    out = {}
+    for m in models:
+        name = str(m.get("name") or "")
+        short = name[:-7] if name.endswith(":latest") else name
+        if short and short not in own:
+            out[short] = str(m.get("expires_at") or "")
+    return out
+
+
+def other_program_vram_mb(base_url: str = OLLAMA_BASE):
+    """Megabytes of the card in use by programs OTHER than Ollama, or None if unknown."""
+    try:
+        import subprocess
+        used = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip().splitlines()
+        total_used = max(int(x) for x in used if x.strip().isdigit())
+        with httpx.Client(timeout=4.0) as client:
+            models = client.get(f"{base_url.rstrip('/')}/api/ps").json().get("models") or []
+        ollama_mb = sum(int(m.get("size_vram") or 0) for m in models) // (1024 * 1024)
+        return max(0, total_used - ollama_mb)
+    except Exception:
+        return None
+
+
+def yield_gpu(own, stop_event=None, what: str = "check", *, sleep=None, clock=None,
+              foreign=None, other_mb=None) -> float:
+    """Before a long BACKGROUND job: if someone else is using the card, let them finish first.
+
+    Waits while another program's model is in active use (its expiry keeps moving) or while a
+    non-Ollama program holds a large share of the card. Bounded - a watch is delayed, never
+    starved. Returns the seconds waited. Interactive work (a person's chat) never calls this.
+    The keyword arguments exist so the timing can be tested without a card."""
+    sleep = sleep or (stop_event.wait if stop_event is not None else time.sleep)
+    clock = clock or time.monotonic
+    foreign = foreign or (lambda: foreign_models(own))
+    other_mb = other_mb or other_program_vram_mb
+    start = clock()
+    seen: dict = {}
+    quiet_since = start
+    said = False
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            break
+        theirs = foreign()
+        mb = other_mb() or 0
+        heavy = mb >= _OTHER_PROGRAM_MB
+        if not theirs and not heavy:
+            break
+        now = clock()
+        if theirs != seen:                       # new, or used again since the last look
+            seen, quiet_since = dict(theirs), now
+        idle = bool(theirs) and (now - quiet_since) >= _COURTESY_QUIET_S
+        if not heavy and (idle or not theirs):
+            break                                # loaded but nobody is using it
+        if (now - start) >= (_OTHER_PROGRAM_MAX_S if heavy else _COURTESY_MAX_S):
+            log.info("Sharing the graphics card: waited %.0f s for %s - going ahead with the "
+                     "%s anyway", now - start, ", ".join(theirs) or "another program", what)
+            break
+        if not said:
+            said = True
+            log.info("Sharing the graphics card: %s - holding the %s until it is free",
+                     (", ".join(sorted(theirs)) + " is in use by another program") if theirs
+                     else f"another program is using {mb / 1024:.1f} GB of the card", what)
+        sleep(_COURTESY_POLL_S)
+    waited = clock() - start
+    if said and waited >= 1:
+        log.info("Sharing the graphics card: the %s starts now (waited %.0f s)", what, waited)
+    return waited
+
+
 # Cloud model a role defaults to when it is routed to Anthropic without an explicit model.
 # Chosen for the plan's cost/latency tiers: Haiku for the hot/cheap roles, Sonnet for chat,
 # Opus for the slow thorough vet. A user can override any of these per role in config.
@@ -353,7 +462,8 @@ def _ollama_chat(messages: list[dict], model: str, *, format_json: bool,
         msgs[-1]["images"] = [_shrink_image_b64(i) for i in images]
         if num_ctx <= 0:
             num_ctx = _VISION_NUM_CTX
-    payload: dict = {"model": model, "messages": msgs, "stream": False}
+    payload: dict = {"model": model, "messages": msgs, "stream": False,
+                     "keep_alive": LOCAL_KEEP_ALIVE}
     if format_json:
         payload["format"] = "json"
     # Ollama's DEFAULT context window is small (4096); a longer prompt is silently truncated

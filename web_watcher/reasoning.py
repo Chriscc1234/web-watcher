@@ -201,6 +201,7 @@ class Reasoner:
             "model":    model,
             "messages": messages,
             "stream":   False,
+            "keep_alive": "60s",
             "format":   "json",   # constrains output to valid JSON syntax
         }
         from web_watcher.llm import LOCAL_NUM_CTX

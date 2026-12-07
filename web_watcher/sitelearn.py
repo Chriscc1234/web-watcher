@@ -406,6 +406,7 @@ def _polish_profile(model: str, url: str, profile: dict, raw_cards: list) -> dic
             {"role": "user",   "content": facts},
         ],
         "stream": False,
+        "keep_alive": "60s",
         "format": "json",
         "options": {"num_ctx": _llm.LOCAL_NUM_CTX},
     }

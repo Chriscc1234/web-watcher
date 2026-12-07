@@ -797,6 +797,19 @@ def _night_wake_slots(now=None):
     return slots
 
 
+def _yield_gpu_to_others(watch, cfg, stop_event=None) -> None:
+    """Let other programs on this PC finish with the graphics card before a check starts."""
+    import os as _os
+    if _os.environ.get("PYTEST_CURRENT_TEST"):
+        return                                   # tests must not poll a real Ollama
+    try:
+        from web_watcher import llm
+        llm.yield_gpu(llm.own_local_models(cfg), stop_event,
+                      what=f"next check of {watch.name!r}")
+    except Exception as exc:
+        log.debug("gpu courtesy check skipped: %s", exc)
+
+
 def _in_quiet_hours(watch, now=None) -> bool:
     """Should this watch sit out the current hour? Only quiet-listed sites ever do — and
     even they get the night-check exception: during a wake slot, sweeps run normally."""
@@ -837,6 +850,7 @@ def _run_agent_continuous_sweep(
         log.info("Quiet hours for %r — a person is asleep; skipping this sweep "
                  "(resumes after ~%02d:00)", watch.name, int(_quiet_window_today()[1]))
         return
+    _yield_gpu_to_others(watch, cfg, stop_event)
 
     from web_watcher.agent import run_agent
 
@@ -1350,6 +1364,7 @@ def _run_continuous_sweep(
                  "(resumes after ~%02d:00)", watch.name, int(_quiet_window_today()[1]))
         return -1                     # 'couldn't run' — must not feed the blind-scraper streak
 
+    _yield_gpu_to_others(watch, cfg, stop_event)
     run_ts   = datetime.now(timezone.utc).isoformat()
     # Self-heal the URL's location from the watch instruction (fixes an existing watch whose
     # stored craigslist/eBay URL points at the wrong region), then apply the sweep variation.
@@ -3532,6 +3547,7 @@ Be specific in the summary — include the key numbers and reasoning.
                 {"role": "user",   "content": user_msg},
             ],
             "stream": False,
+            "keep_alive": "60s",
             "format": "json",
             "options": {"num_ctx": llm.LOCAL_NUM_CTX},
         }

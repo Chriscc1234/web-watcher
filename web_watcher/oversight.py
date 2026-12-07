@@ -424,6 +424,7 @@ class OversightAgent:
                      "content": f"{running} of {total} watches running. Facts: {facts}\nYour line:"},
                 ],
                 "stream": False,
+                "keep_alive": "60s",
                 # Same window as every other text call, or Ollama reloads the model.
                 "options": {"num_ctx": _local_num_ctx()},
             }

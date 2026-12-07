@@ -125,3 +125,73 @@ def test_the_agents_own_prompt_is_budgeted_below_the_window():
     assert "referral_code" not in text
     assert agent._est_tokens(text) < 3_500               # sixty links used to be ~9,000 tokens
     assert "[59] LINK" in text                           # indexes are untouched
+
+
+# ── sharing the graphics card ───────────────────────────────────────────────────────────
+
+def test_every_ollama_call_lets_go_of_the_card_quickly():
+    """Ollama keeps a model 5 minutes after each use unless told otherwise, and the LAST call
+    sets the timer - so one caller without a keep-alive puts 12 GB back on the card for 5
+    minutes. With a watch checking every 5 minutes that meant always."""
+    import re
+    assert llm.LOCAL_KEEP_ALIVE == "60s"
+    for path in SRC.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if path.name in ("gpu_detect.py",):            # install-time probe
+            continue
+        for m in re.finditer(r'"stream":\s*False', text):
+            window = text[m.start():m.start() + 200]
+            assert "keep_alive" in window, f"{path.name}: an Ollama payload has no keep_alive"
+        for value in re.findall(r'"keep_alive":\s*"([^"]+)"', text):
+            assert value == llm.LOCAL_KEEP_ALIVE, f"{path.name}: keep_alive {value!r} disagrees"
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_a_background_check_waits_while_someone_else_is_using_the_card():
+    c = _Clock()
+    # Another project's model is used again every poll for 2 minutes, then goes quiet.
+    def theirs():
+        stamp = int(min(c.t, 120) // 15)
+        return {"gemma4:12b": f"exp-{stamp}"}
+    waited = llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=theirs,
+                           other_mb=lambda: 900)
+    assert 170 <= waited <= 200          # ~2 min of their work + 60 s of quiet, then we go
+
+
+def test_nobody_else_means_no_wait_and_a_wait_is_always_bounded():
+    c = _Clock()
+    assert llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=lambda: {},
+                         other_mb=lambda: 1200) == 0
+    # A model that is loaded but untouched is idle: one minute of looking, then go.
+    c = _Clock()
+    assert llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now,
+                         foreign=lambda: {"bge-m3": "same"}, other_mb=lambda: 0) <= 75
+    # Someone who never stops does not starve the watch.
+    c = _Clock()
+    busy = lambda: {"gemma4:12b": f"exp-{c.t}"}
+    assert llm.yield_gpu({"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=busy,
+                         other_mb=lambda: 0) <= llm._COURTESY_MAX_S + 15
+    # A game or speech-to-text holding the card (not Ollama) is waited for too, a bit longer.
+    c = _Clock()
+    assert llm._COURTESY_MAX_S < llm.yield_gpu(
+        {"qwen2.5:14b"}, sleep=c.sleep, clock=c.now, foreign=lambda: {},
+        other_mb=lambda: 9000) <= llm._OTHER_PROGRAM_MAX_S + 15
+
+
+def test_our_own_models_are_not_someone_else():
+    from web_watcher.config import AppConfig
+    cfg = AppConfig()
+    cfg.models.text_model, cfg.models.vision_model = "qwen2.5:14b", "qwen2.5vl:7b"
+    own = llm.own_local_models(cfg)
+    assert {"qwen2.5:14b", "qwen2.5vl:7b", "qwen3:14b", "qwen2.5:72b"} <= own
+    assert "gemma4:12b" not in own and "bge-m3" not in own

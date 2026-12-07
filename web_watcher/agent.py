@@ -2035,6 +2035,7 @@ def _query_llm(
                     "images":  [img_b64],
                 }],
                 "stream": False,
+                "keep_alive": "60s",
                 "options": {"num_ctx": _VISION_NUM_CTX},
             }
             with _gpu_slot(), httpx.Client(timeout=OLLAMA_TIMEOUT) as client:
@@ -2132,6 +2133,7 @@ def _query_llm(
             {"role": "user",   "content": user_msg},
         ],
         "stream": False,
+        "keep_alive": "60s",
         # format=json constrains output to a single valid JSON object. This is the
         # reliable path across all model tiers (qwen2.5:14b down to qwen2.5:3b on
         # weaker machines). Capable instruct models still fill the 'thought' field
@@ -2478,6 +2480,7 @@ def _describe_page(page: Page, vision_model: str) -> str:
                 "images":  [img_b64],
             }],
             "stream": False,
+            "keep_alive": "60s",
             "options": {"num_ctx": _VISION_NUM_CTX},
         }
         with _gpu_slot(), httpx.Client(timeout=OLLAMA_TIMEOUT) as client:

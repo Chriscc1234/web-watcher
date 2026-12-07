@@ -89,6 +89,7 @@ def main() -> int:
     # ---- per-watch activity --------------------------------------------------------------
     sweeps, harvested, alerts, typed, located = defaultdict(set), defaultdict(list), Counter(), {}, {}
     too_old = stuck = unstuck = walls = 0
+    gpu_waits: list[int] = []
     chats, errors, cloud = [], Counter(), []
     current = None
     for t, level, module, msg in lines:
@@ -109,6 +110,9 @@ def main() -> int:
         if m and current:
             located[current] = m.group(1)[:60]
         too_old += "Not alerting" in msg or "older than its" in msg
+        if "Sharing the graphics card" in msg and "starts now" in msg:
+            m2 = re.search(r"waited (\d+) s", msg)
+            gpu_waits.append(int(m2.group(1)) if m2 else 0)
         stuck += "Agent stuck" in msg
         unstuck += "Get-unstuck pass" in msg
         walls += bool(re.search(r"login wall|checkpoint|identity check|halt engaged", msg, re.I))
@@ -146,6 +150,8 @@ def main() -> int:
         print("- (no watches)")
 
     print(f"\nAGE LIMIT: {too_old} listing(s) held back as too old")
+    print(f"GRAPHICS CARD: waited for other programs {len(gpu_waits)}x"
+          + (f" (longest {max(gpu_waits)} s, total {sum(gpu_waits)} s)" if gpu_waits else ""))
     print(f"BROWSING AGENT: stuck {stuck}x, recovery passes {unstuck}x, login/checkpoint mentions {walls}")
     if stuck > 6:
         flags.append(f"The browsing agent got stuck {stuck} times in {hours:g} h.")

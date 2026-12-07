@@ -4489,6 +4489,31 @@ def _promises_action(message: str, pattern) -> bool:
     return False
 
 
+# "I've set up / created / updated ..." - a claim that the work is ALREADY done.
+_CLAIMS_DONE_RE = re.compile(
+    r"\bi(?:" + _APOS + r"ve| have)\s+(?:now\s+|just\s+|already\s+|gone ahead and\s+)?"
+    r"(?:set\s+(?:it\s+|that\s+|this\s+|everything\s+)?up|created|updated|added|changed|"
+    r"configured|made|saved)\b",
+    re.IGNORECASE)
+_PENDING_LEAD = "Here's what I'd set up - nothing is created or changed until you say yes."
+
+
+def _unclaim_done(message: str) -> str:
+    """A proposal is still waiting on the person's yes, so nothing has been done yet: drop the
+    sentences that say it has, and lead with the truth. The model wrote "I've set up the
+    continuous watch for you" above a card that had created nothing."""
+    pieces = re.split(r"((?<=[.!?])\s+)", message or "")
+    kept = []
+    for i in range(0, len(pieces), 2):
+        sentence = pieces[i]
+        gap = pieces[i + 1] if i + 1 < len(pieces) else ""
+        if _CLAIMS_DONE_RE.search(sentence):
+            continue
+        kept.append(sentence + gap)
+    body = "".join(kept).strip()
+    return _PENDING_LEAD + ("\n\n" + body if body else "")
+
+
 def _reply_commits_to_action(message: str) -> bool:
     """True if the assistant's reply states it IS setting up / changing a watch (not just asking).
     Lets a committed create proceed even if the message also contains an optional question."""
@@ -6081,6 +6106,12 @@ def _complete_assistant_turn(system: str, messages: list, cfg, model: str,
             message = ("Hmm — I meant to do that just now, but nothing actually went through "
                        "on my side. Tell me once more exactly what you'd like and I'll do it "
                        "properly this time.")
+
+        # NOTHING IS DONE UNTIL IT IS CONFIRMED: a card that is still waiting on a yes must
+        # not sit under a sentence saying the watch already exists.
+        if suggestions and _CLAIMS_DONE_RE.search(message or ""):
+            log.info("chat: reply claimed the work was done while a proposal is pending - corrected")
+            message = _unclaim_done(message)
 
         if listings and _should_replace_prose(message):
             what = (lq or {}).get("watch") or "your watches"

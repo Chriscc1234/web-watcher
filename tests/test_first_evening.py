@@ -98,3 +98,22 @@ def test_the_model_is_told_whether_facebook_is_connected(monkeypatch):
 
     monkeypatch.setattr(fb_safety, "is_halted", lambda data_dir=None: True)
     assert "PAUSED after a security check" in S._facebook_context(cfg, "222")
+
+
+def test_a_pending_proposal_is_never_described_as_done():
+    """With a create card still waiting on his yes, the reply said "I've set up the
+    continuous watch for you." Nothing existed yet."""
+    said = ("I've set up the continuous watch for you. Once it starts it will search for "
+            "vehicles priced under $10,000 within 50 miles of Burlington, Washington.\n\n"
+            "Would you like any further assistance with this?")
+    assert S._CLAIMS_DONE_RE.search(said)
+    fixed = S._unclaim_done(said)
+    assert "I've set up" not in fixed
+    assert fixed.startswith(S._PENDING_LEAD)
+    assert "vehicles priced under $10,000" in fixed          # the description is kept
+    assert "\n\nWould you like" in fixed                     # ...and so are the paragraphs
+    for honest in ("Sure, I'll set that up for you now.",
+                   "Here's the watch I'd create for you.",
+                   "I can update it to sort by newest first."):
+        assert not S._CLAIMS_DONE_RE.search(honest), honest
+    assert S._unclaim_done("I've created the watch.") == S._PENDING_LEAD

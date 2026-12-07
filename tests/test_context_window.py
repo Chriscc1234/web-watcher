@@ -130,9 +130,12 @@ def test_the_agents_own_prompt_is_budgeted_below_the_window():
 # ── sharing the graphics card ───────────────────────────────────────────────────────────
 
 def test_every_ollama_call_lets_go_of_the_card_quickly():
-    """Ollama keeps a model 5 minutes after each use unless told otherwise, and the LAST call
-    sets the timer - so one caller without a keep-alive puts 12 GB back on the card for 5
-    minutes. With a watch checking every 5 minutes that meant always."""
+    """Ollama keeps a model 5 minutes after each use unless told otherwise; with a watch
+    checking every 5 minutes that meant always. An explicit keep_alive sticks to the LOADED
+    model (later calls without one inherit it - measured on 0.40.21 by the local-AI
+    session), but the 5-minute default returns whenever a call WITHOUT one is the call that
+    loads the model: first use, or a reload after an eviction or a window change. Any of
+    our calls can be that call, so every one of them sends it."""
     import re
     assert llm.LOCAL_KEEP_ALIVE == "60s"
     for path in SRC.rglob("*.py"):

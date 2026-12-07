@@ -77,3 +77,30 @@ def test_the_slow_audit_waits_for_a_quiet_chat(monkeypatch):
     src = _stdlib_inspect.getsource(services.ServiceManager._review_scheduler)
     assert src.index("seconds_since_chat") < src.index("overdue_by")
     assert services._REVIEW_CHAT_QUIET_S >= 600
+
+
+def test_an_offer_or_a_how_to_is_not_a_promise():
+    """With its whole prompt in view the model explains and offers; the promise checks read
+    that as 'creating a watch right now', escalated a no-op turn to two paid cloud calls and
+    replaced a good answer with 'I meant to do that just now'. Real replies from 2026-12-06."""
+    from web_watcher.dashboard import server as S
+    offers = [
+        "I'm here and ready to help. To set up a new watch, just tell me what you want to "
+        "watch for and on which site. For example, 'watch for 4x4 trucks under $10k on "
+        "Craigslist Seattle'. Then I'll create the watch for you.",
+        "You're welcome! If you need any help setting up watches or have any questions, "
+        "feel free to ask. I'm here to help.",
+        "Would you like me to set up a watch for that?",
+    ]
+    for reply in offers:
+        assert not S._promises_action(reply, S._COMMIT_RE), reply
+        assert not S._promises_action(reply, S._CLAIMS_SETUP_NOW_RE), reply
+    promises = [
+        "Sure, I'll set up a watch for vehicles priced under $10,000 near Burlington.",
+        "Setting up a Miata watch under $8k near Anacortes now.",
+        "Got it. I'll set up the watch to use a logged-in Facebook account. Sound good?",
+    ]
+    for reply in promises:
+        assert S._promises_action(reply, S._COMMIT_RE), reply
+    assert S._promises_action("Sure thing! I'm setting up that watch on Craigslist now.",
+                              S._CLAIMS_SETUP_NOW_RE)

@@ -4422,6 +4422,35 @@ def _chat_context_limit(cfg) -> int:
     return _CHAT_CONTEXT_MESSAGES
 
 
+_APOS = "['" + chr(0x2019) + "]"
+# A sentence that only OFFERS or EXPLAINS is not a claim that something is being done now:
+# "To set up a new watch, just tell me what you want. Then I'll create it for you." /
+# "If you need any help setting up watches, feel free to ask."
+_NOT_A_PROMISE_RE = re.compile(
+    r"^(?:then|if|once|after that|to (?:set up|create|add|start|make))\b|"
+    r"\b(?:tell me|let me know|just say|feel free|you can|you could|how to|would you like|"
+    r"do you want|want me to|shall i|should i|for example|for instance|such as|"
+    r"if you(?:" + _APOS + r"d|" + _APOS + r"re| would| want| need| like| are)?|"
+    r"once you|when you" + _APOS + r"?re ready)\b",
+    re.IGNORECASE)
+
+
+def _promises_action(message: str, pattern) -> bool:
+    """Does any sentence of the reply actually CLAIM an action (per `pattern`), as opposed to
+    asking a question, offering, or explaining how? The bare pattern search treated an offer
+    as a promise: a how-to answer was escalated to two paid cloud calls and then replaced
+    with "I meant to do that just now" - about a request nobody had made."""
+    for sentence in re.split(r"(?<=[.!?:])\s+|\n+", message or ""):
+        sentence = sentence.strip(" \t-*")
+        if not sentence or sentence.endswith("?"):
+            continue
+        if _NOT_A_PROMISE_RE.search(sentence):
+            continue
+        if pattern.search(sentence):
+            return True
+    return False
+
+
 def _reply_commits_to_action(message: str) -> bool:
     """True if the assistant's reply states it IS setting up / changing a watch (not just asking).
     Lets a committed create proceed even if the message also contains an optional question."""
@@ -5314,7 +5343,7 @@ def _extract_result_usable(text: str, reply: str) -> bool:
         return False
     if not isinstance(d, dict):
         return False
-    if _reply_commits_to_action(reply or ""):
+    if _promises_action(reply or "", _COMMIT_RE):
         return bool(d.get("watches") or d.get("watch")
                     or d.get("watch_actions") or d.get("listing_query"))
     return True
@@ -5971,7 +6000,7 @@ def _complete_assistant_turn(system: str, messages: list, cfg, model: str,
         # the sentence and the system disagreed and the person was simply misled. If the words
         # claim an action and no action survived, say the true thing instead: ask for what is
         # actually needed to do it.
-        if (_CLAIMS_SETUP_NOW_RE.search(message or "") and not suggestions and not watch_actions
+        if (_promises_action(message, _CLAIMS_SETUP_NOW_RE) and not suggestions and not watch_actions
                 and not listings and not program_action):
             log.info("chat: reply promised an action with none to perform — asking instead")
             message = ("Hmm — I meant to do that just now, but nothing actually went through "

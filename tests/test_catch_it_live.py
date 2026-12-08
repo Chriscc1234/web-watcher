@@ -260,6 +260,24 @@ def test_a_scripted_look_harvests_scrolls_and_stops_when_told():
     assert wheel == [] and harvests == [1]        # a stop request or security check: no scrolling
 
 
+def test_a_scripted_look_goes_down_to_about_150_cards(monkeypatch):
+    monkeypatch.setattr(sch.time, "sleep", lambda s: None)
+    cards = []
+    page = NS(mouse=NS(wheel=lambda x, y: None))
+    harvest = lambda p: cards.extend(range(24))           # each look loads about 24 more cards
+    sch._scripted_browse(page, harvest, lambda p: False, count=lambda: len(cards))
+    assert 150 <= len(cards) <= 190 + 24
+    # A short page: it stops once two scrolls in a row bring nothing new.
+    cards.clear()
+    looks = []
+    def short(p):
+        looks.append(1)
+        if len(cards) < 48:
+            cards.extend(range(24))
+    sch._scripted_browse(page, short, lambda p: False, count=lambda: len(cards))
+    assert len(cards) == 48 and len(looks) <= 5
+
+
 def test_a_scripted_look_survives_a_page_that_breaks():
     def boom(x, y):
         raise RuntimeError("page closed")

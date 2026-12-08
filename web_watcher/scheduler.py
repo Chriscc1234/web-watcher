@@ -831,19 +831,36 @@ def _in_quiet_hours(watch, now=None) -> bool:
         return False
 
 
-def _scripted_browse(page, harvest, should_stop) -> None:
+_BROWSE_MIN_BURSTS, _BROWSE_MAX_BURSTS = 3, 9
+_BROWSE_TARGET = (150, 190)      # cards to have seen before stopping
+
+
+def _scripted_browse(page, harvest, should_stop, count=None) -> None:
     """Look at a results page the way a person refreshing it does: take in the top, scroll a
     few times. Nothing is decided by a model.
 
     On a site whose search, category, radius and order were all set through its own controls
     there is nothing left to explore, and the model sent to "explore" Facebook anyway spent up
     to twelve steps a check typing 50 into the price boxes and switching on filters nobody
-    asked for (which then had to be detected and undone)."""
+    asked for (which then had to be detected and undone).
+
+    How far down matters. Facebook's newest-first page does not keep the newest ads at the
+    top: on 2026-12-08, checks that looked at 100 cards or fewer found 2 or 3 new ads on
+    average and nothing at all two times in three, while checks that looked at more than 100
+    found 7 or 8 - ads up to 57 minutes old that four shallow checks had scrolled past. So with
+    `count` (cards seen so far) it keeps scrolling until about 150-190 cards have been seen,
+    stopping early when the page has no more to load."""
     try:
         harvest(page)
-        for i in range(random.randint(2, 4)):
+        target = random.randint(*_BROWSE_TARGET)
+        bursts = random.randint(2, 4) if count is None else _BROWSE_MAX_BURSTS
+        stalled = 0
+        for i in range(bursts):
             if should_stop(page):
                 return None
+            if count is not None and i >= _BROWSE_MIN_BURSTS and count() >= target:
+                break
+            before = count() if count is not None else 0
             for _ in range(random.randint(3, 6)):
                 page.mouse.wheel(0, random.randint(280, 520))
                 time.sleep(max(0.02, random.gauss(0.12, 0.04)))
@@ -853,6 +870,10 @@ def _scripted_browse(page, harvest, should_stop) -> None:
                     time.sleep(max(0.02, random.gauss(0.14, 0.05)))
             time.sleep(max(0.5, random.gauss(1.2, 0.35)))
             harvest(page)
+            if count is not None:
+                stalled = stalled + 1 if count() <= before else 0
+                if stalled >= 2:         # the page has no more to show
+                    break
         should_stop(page)            # notes a security check met while scrolling
     except Exception as exc:
         log.debug("scripted browse stopped early: %s", exc)
@@ -1147,7 +1168,8 @@ def _run_agent_continuous_sweep(
                  sweep_index, watch.name, plan["style"], plan["start_url"], steps)
     _agent_result = None      # bound before the try so the challenge check below is safe
     try:
-        _agent_result = _scripted_browse(page, _harvest, _should_stop) if scripted else run_agent(
+        _agent_result = _scripted_browse(page, _harvest, _should_stop,
+                                         count=lambda: len(harvested)) if scripted else run_agent(
             page,
             instruction   = instruction,
             model         = model,

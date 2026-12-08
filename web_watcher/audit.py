@@ -208,7 +208,8 @@ def deterministic_findings(ev: dict) -> list[dict]:
     if m:
         stated = (m.group(1) or m.group(2) or "").replace(",", "")
         cfg_text = f"{ev['instruction']} {ev['judgment_prompt']} " + " ".join(ev["urls"])
-        if stated and stated not in cfg_text:
+        # "$10000" in chat and "$10,000" in the watch are the same cap.
+        if stated and stated not in cfg_text.replace(",", ""):
             add("origin_budget_missing", "high",
                 f"the user asked for under ${stated} in chat, but no such cap appears in "
                 f"the watch's instruction or urls",

@@ -1502,10 +1502,53 @@ def _beyond_stated_radius(watch, listings: list) -> tuple:
     near, far = [], []
     for l in listings:
         try:
-            (far if _measured_facts(watch, l).get("too_far") else near).append(l)
+            _m = _measured_facts(watch, l)
+            if _m.get("miles") is None:
+                _note_unplaced(l)
+            (far if _m.get("too_far") else near).append(l)
         except Exception:
             near.append(l)
     return near, far
+
+
+_UNPLACED_TOWNS: set = set()
+
+
+def _note_unplaced(l) -> None:
+    """Say once per town that it could not be found on the map, so the hole can be filled."""
+    try:
+        from web_watcher.cl_geo import parse_city_state
+        cs = parse_city_state(getattr(l, "title", "") or "")
+        if cs and cs not in _UNPLACED_TOWNS:
+            _UNPLACED_TOWNS.add(cs)
+            log.info("Cannot place %s, %s on the map - the distance of its listings is not "
+                     "being checked", cs[0][-30:], cs[1])
+    except Exception:
+        pass
+
+
+def _read_order(watch, listings: list) -> list:
+    """The order to open ads in: anything priced under 1% of the watch's budget goes last.
+
+    A search for vehicles under $10,000 is also shown $6 toy cars, and every ad opened takes
+    about 40 seconds. On 2026-12-07 a quarter of the day's reads (38 of 150) went to items
+    under $100 while real cars waited unread, some until they were past the watch's one-hour
+    limit. Nothing is dropped: the cheap ones are read after the rest when the check still
+    has reads left, and they are judged from their card either way."""
+    try:
+        cap = _price_cap_for(watch)
+        if not cap or cap < 1000:
+            return list(listings)
+        floor = cap * 0.01
+
+        def _cheap(l):
+            # The card's own figure: the price parser sets aside anything under $10 as a
+            # placeholder, and those are exactly the toy cars.
+            m = re.match(r"\s*[$]\s?(\d[\d,]*)", getattr(l, "price", "") or "")
+            return bool(m) and int(m.group(1).replace(",", "")) < floor
+        return [l for l in listings if not _cheap(l)] + [l for l in listings if _cheap(l)]
+    except Exception:
+        return list(listings)
 
 
 def _explore_matches(watch, cfg, db_path, page, stop_event=None) -> int:
@@ -2281,7 +2324,7 @@ def _process_sweep_listings(
     # (transmission, 4x4, mileage, condition), not just the card title. Only the agent
     # sweep enables this (fetch_bodies); the scraper sweep stays cheap. Capped per sweep.
     if fetch_bodies and page is not None and fresh:
-        _capture_listing_bodies(page, fresh[:_MAX_BODY_FETCH], stop_event)
+        _capture_listing_bodies(page, _read_order(watch, fresh)[:_MAX_BODY_FETCH], stop_event)
 
     # Rating judge: rate every fresh listing against the watch's criteria (its instruction,
     # plus any judgment_prompt) and keep those >= min_rating. This runs for EVERY watch —
@@ -2771,6 +2814,9 @@ def _filter_listings_by_judgment(new_listings: list, watch: Watch, cfg: AppConfi
                     log.info("   second look (%s): %r was rejected as %r — sending to verify",
                              tag, (l.title or "")[:50], (why or "")[:40])
                     l.rating = threshold
+                    # Overruled, so its words go too: "$9,495 - price too high" reached a
+                    # phone on a $10,000 watch, under a vet line saying every criterion was met.
+                    l.judge_reason = _facts_reason(watch, l)
                     keep.append(l)
         log.info("Rating judge kept %d/%d (>=%d) for %r",
                  len(keep), len(new_listings), threshold, watch.name)
@@ -2850,6 +2896,50 @@ def _watch_states_price(watch) -> bool:
         r"less than|no more than|cheap)\b", text, re.IGNORECASE))
 
 
+# "Price too low" - against a watch that states only a MAXIMUM. Whether a cheap ad is a scam
+# is the vet's question (it scores scam risk); it is not a failed criterion.
+_PRICE_LOW_REASON_RE = re.compile(
+    r"\bprice\s+(?:is\s+)?(?:too|very|suspiciously|unusually)\s+(?:low|cheap)\b|"
+    r"\btoo\s+cheap\b|\bunder\s?priced\b", re.I)
+_MIN_PRICE_WORDS_RE = re.compile(
+    r"\b(?:over|above|at\s+least|more\s+than|min(?:imum)?(?:\s+price)?(?:\s+of)?|from|between)"
+    r"\s+[$]?\s?\d", re.I)
+_REJECTION_WORDS_RE = re.compile(
+    r"\b(?:too\s+(?:high|far|old|expensive|low|cheap)|out\s+of\s+range|exceeds?|"
+    r"not\s+(?:under|within|recent|listed)|mismatch)\b", re.I)
+
+
+def _watch_states_min_price(watch) -> bool:
+    text = f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}"
+    return bool(_MIN_PRICE_WORDS_RE.search(text))
+
+
+def _reads_as_rejection(why: str) -> bool:
+    """Does this one-line reason say the listing FAILS something?"""
+    why = why or ""
+    return bool(_FAILING_REASON_RE.search(why) or _PRICE_REASON_RE.search(why)
+                or _PRICE_LOW_REASON_RE.search(why) or _REJECTION_WORDS_RE.search(why))
+
+
+def _facts_reason(watch, l) -> str:
+    """A reason line made only of what was measured. It replaces a model's rejection once
+    that rejection has been overruled, so the alert never carries a "no" the app set aside."""
+    parts = []
+    try:
+        cap, val = _price_cap_for(watch), _listing_price_value(l)
+        if cap and val is not None and val <= cap * (1 + _PRICE_TOLERANCE):
+            parts.append("price within the limit" if val <= cap else "price just over the limit")
+    except Exception:
+        pass
+    try:
+        _m = _measured_facts(watch, l)
+        if _m.get("miles") is not None and not _m.get("too_far"):
+            parts.append(f"{_m['miles']} miles away")
+    except Exception:
+        pass
+    return ", ".join(parts) or "meets the stated limits"
+
+
 _NOT_THE_THING_RE = re.compile(
     r"\bnot\s+an?\s+(?!match\b)\w+|\bnot\s+(?:the|what|really)\b|\bisn'?t\s+an?\b|"
     r"\bwrong\s+(?:item|kind|type|category|thing)\b|\bparts?\s+only\b", re.I)
@@ -2900,6 +2990,12 @@ def _appealable_rejection(watch, why: str, title: str, listing=None) -> str:
         else:
             grounds.append("no stated budget")
         rest = _PRICE_REASON_RE.sub(" ", rest)
+    if _PRICE_LOW_REASON_RE.search(rest):
+        # "Price too low" removed a $900 Elantra from a watch for vehicles under $10,000.
+        if _watch_states_min_price(watch):
+            return ""                      # the user DID set a floor - stands
+        grounds.append("no stated minimum price")
+        rest = _PRICE_LOW_REASON_RE.sub(" ", rest)
     if _YEAR_REASON_RE.search(rest):
         # year — the reason is about AGE and the watch never mentioned a year. Same disease
         # as the invented budget, seen live the first hour of the Tacoma watch: a 1997
@@ -3407,6 +3503,8 @@ def _alert_new_listings(
             title += f" (listed {freshness.describe(_m['age'])} ago)"
         rating = getattr(l, "rating", None)
         why    = _html.unescape(getattr(l, "judge_reason", "") or "")
+        if why and _reads_as_rejection(why):
+            why = _facts_reason(watch, l)      # it passed every gate; do not send a "no"
         star_prefix = f"{_stars(rating)} " if rating else ""
         summary = f"{star_prefix}New match: {title}" + (f" — {price}" if price else "")
         if why:

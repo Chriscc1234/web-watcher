@@ -133,14 +133,44 @@ def place_latlon_in_state(name: str, state: str) -> tuple[float, float] | None:
     """Coordinates for 'City, ST' when the STATE is known — the unambiguous case. 'Miami'
     alone is many towns (FL, OK, AZ…) and unresolvable without a nearby anchor; 'Miami, FL'
     is exact. Listings write the state right on the card, so use it."""
-    cands = _place_table().get((name or "").strip().lower())
     st = (state or "").strip().upper()
-    if not cands or not st:
+    if not st:
         return None
-    matches = [c for c in cands if c[0].upper() == st]
-    if len(matches) == 1:
-        return (matches[0][1], matches[0][2])
+    for form in _name_forms(name):
+        extra = _EXTRA_PLACES.get((form, st))
+        if extra:
+            return extra
+        matches = [c for c in (_place_table().get(form) or []) if c[0].upper() == st]
+        if len(matches) == 1:
+            return (matches[0][1], matches[0][2])
     return None
+
+
+# Towns real listing cards have named that the Census places file leaves out. A town that
+# cannot be placed is never measured, so its ads pass any radius: a car in Lakebay, 86 miles
+# from Burlington, reached a person who asked for 50.
+_EXTRA_PLACES = {
+    ("lakebay", "WA"): (47.2579, -122.7576),
+    ("eastsound", "WA"): (48.6968, -122.9055),
+}
+# How cards shorten a name -> how the places file spells it ("Mt Vernon, WA" is Mount Vernon,
+# five miles from Burlington, and was not being measured at all).
+_NAME_STARTS = (("mt. ", "mount "), ("mt ", "mount "), ("ft. ", "fort "), ("ft ", "fort "),
+                ("st ", "st. "), ("saint ", "st. "))
+_NAME_ENDS = (" island",)
+
+
+def _name_forms(name: str) -> list[str]:
+    """The spellings to try for a place name, the one given first."""
+    n = re.sub(r"\s+", " ", (name or "").strip().lower())
+    forms = [n] if n else []
+    for a, b in _NAME_STARTS:
+        if n.startswith(a):
+            forms.append(b + n[len(a):])
+    for tail in _NAME_ENDS:
+        if n.endswith(tail) and len(n) > len(tail):
+            forms.append(n[:-len(tail)])
+    return forms
 
 
 def nearest_zip(lat: float, lon: float) -> str | None:
@@ -612,9 +642,16 @@ def city_state_latlon(text: str) -> tuple[float, float] | None:
     "any vehicle under $10000 within 50 miles of Burlington Washington" resolved to nothing:
     only 'in/near/around <town>' and nationally-unique bare town names were understood, and
     Burlington is a town in a dozen states. The state the person wrote settles it."""
-    for m in _CITY_THEN_STATE_RE.finditer(text or ""):
+    text, pos = text or "", 0
+    while True:
+        m = _CITY_THEN_STATE_RE.search(text, pos)
+        if not m:
+            return None
         st = state_abbr(m.group(2))
         if not st:
+            # Two letters that are not a state may begin the town itself: in "crown victoria
+            # Mt Vernon, WA" the first match ends at "Mt", and Vernon alone is nowhere.
+            pos = m.start(2)
             continue
         words = m.group(1).split()
         for size in (2, 1):
@@ -622,7 +659,7 @@ def city_state_latlon(text: str) -> tuple[float, float] | None:
                 got = place_latlon_in_state(" ".join(words[-size:]).strip(" .'-"), st)
                 if got:
                     return got
-    return None
+        pos = m.end()
 
 
 def parse_city_state(text: str) -> tuple[str, str] | None:

@@ -152,6 +152,15 @@ def test_origin_budget_present_is_quiet():
     assert "origin_budget_missing" not in _kinds(ev)
 
 
+def test_origin_budget_with_a_comma_is_quiet():
+    """"$10000" in the chat and "$10,000" in the watch are the same cap; this was reported
+    as a missing budget, severity high, on a watch that had it."""
+    ev = _ev(origin_chat=["any vehicle priced under $10000 near Burlington"],
+             instruction="Find vehicles priced under $10,000 within 50 miles of Burlington, WA",
+             urls=["https://x?q=cars"])
+    assert "origin_budget_missing" not in _kinds(ev)
+
+
 def test_data_only_watches_are_not_flagged_for_unalerted():
     """A watch with notifications off banks matches as market data BY DESIGN — the Tacoma
     watch after "getting a bit tired of tacoma matches. if there is any good data to still

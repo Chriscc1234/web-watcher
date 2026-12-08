@@ -40,7 +40,18 @@ def _anthropic_installed() -> bool:
 OLLAMA_URL     = "http://127.0.0.1:11434"
 # How long the scheduled self-audit will wait for watching to go quiet before running anyway.
 # A continuous watch is busy nearly always, so an unbounded "wait for idle" means never.
-_REVIEW_BUSY_GRACE_S = 2 * 3600.0
+# While a watch is running the audit waits for the night instead, when a Facebook watch is
+# asleep anyway: on 2026-12-07 it started at 19:43 beside a running check, and that check took
+# 41 minutes instead of 10 - on a watch whose owner asked for listings under an hour old.
+_REVIEW_BUSY_GRACE_S = 12 * 3600.0
+_REVIEW_NIGHT_H = (1.25, 6.0)        # local hours, inside the watch's quiet window on any date
+
+
+def _review_night_now(now=None) -> bool:
+    """Is it the part of the night when a watch on a quiet-listed site is not checking?"""
+    from datetime import datetime
+    now = now or datetime.now()
+    return _REVIEW_NIGHT_H[0] <= now.hour + now.minute / 60.0 < _REVIEW_NIGHT_H[1]
 _REVIEW_CHAT_QUIET_S = 15 * 60.0     # the self-audit waits this long after the last chat turn
 OLLAMA_TIMEOUT = 30.0   # seconds to wait for Ollama to become ready after launch
 
@@ -1073,9 +1084,9 @@ class ServiceManager:
                 busy = self.orchestrator_running() or bool(
                     self._scheduler and self._scheduler.running_continuous())
                 overdue_by = (time.time() - last - every) if last else every
-                if busy and overdue_by < _REVIEW_BUSY_GRACE_S:
-                    log.debug("chat review: watching is busy — deferring (%.0f min into the grace "
-                              "period)", max(0.0, overdue_by) / 60)
+                if busy and overdue_by < _REVIEW_BUSY_GRACE_S and not _review_night_now():
+                    log.debug("chat review: a watch is running — waiting for the night (%.0f min "
+                              "into the grace period)", max(0.0, overdue_by) / 60)
                     continue
                 if busy:
                     log.info("chat review: watching is still busy but the audit is %.1fh overdue "

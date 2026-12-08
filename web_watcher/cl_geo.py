@@ -622,7 +622,7 @@ _STATE_NAME_TO_ABBR = {
     "wyoming": "WY",
 }
 _CITY_THEN_STATE_RE = re.compile(
-    r"((?:[A-Za-z][A-Za-z.'\-]+\s+)?[A-Za-z][A-Za-z.'\-]+),?\s+("
+    r"((?:[A-Za-z][A-Za-z.'\-]+\s+){0,2}[A-Za-z][A-Za-z.'\-]+),?\s+("
     + "|".join(sorted((n.replace(" ", r"\s+") for n in _STATE_NAME_TO_ABBR), key=len, reverse=True))
     + r"|[A-Za-z]{2})\b", re.I)
 
@@ -654,7 +654,7 @@ def city_state_latlon(text: str) -> tuple[float, float] | None:
             pos = m.start(2)
             continue
         words = m.group(1).split()
-        for size in (2, 1):
+        for size in (3, 2, 1):               # "Lake Forest Park", "Mount Vernon", "Everett"
             if len(words) >= size:
                 got = place_latlon_in_state(" ".join(words[-size:]).strip(" .'-"), st)
                 if got:

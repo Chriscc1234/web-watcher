@@ -450,3 +450,12 @@ def test_an_over_budget_vehicle_is_never_settled_as_a_match():
     truck = _ad("2006 Dodge ram 2500 Lynnwood, WA", "$13,500",
                 VEHICLE_AD.replace("$5,500", "$13,500"), key="truck")
     assert sch._settled_without_a_model(w, [truck]) == set()
+
+
+# ---- a town with three words in its name ----------------------------------------------------
+
+def test_a_three_word_town_is_placed():
+    from web_watcher import cl_geo
+    assert cl_geo.city_state_latlon("2014 Honda civic Sedan 4D Lake Forest Park, WA") is not None
+    assert cl_geo.city_state_latlon("1999 Subaru Forester Sport Utility 4D Mount Vernon, WA") \
+        == cl_geo.city_state_latlon("Mount Vernon, WA")

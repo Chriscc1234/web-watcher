@@ -138,6 +138,23 @@ CONTROL_HINTS: dict[str, dict] = {
             "option":   "Date listed: Newest first",
             "url_mark": "sortBy=creation_time_descend",
         },
+        # The category list beside a search's results. Not guessed: the agent clicked the
+        # item labelled "Vehicles" 183 times, and the address it led to (in the app's own logs,
+        # 6 and 7 Dec 2026) was .../search/?category_id=546583916084032&query=Vehicles
+        # &referral_ui_component=category_menu_item - 62 to 86 listings, every one a vehicle.
+        "category_items": {
+            "vehicles": {"label": "Vehicles", "id": "546583916084032"},
+        },
+        # The choices in the location dialog's Radius box (the control map recorded "1 mile" |
+        # "2 miles" | "5 miles" | "10 miles" | ...). There is no 50: a watch asking for 50 miles
+        # gets 60 here and the app drops what it measures as beyond 50.
+        "radius_options": (1, 2, 5, 10, 20, 40, 60, 80, 100, 250, 500),
+        # Once the search is set through the controls above, a check is: reload, look at the
+        # order, scroll. No model is needed to browse it, and a model left to "explore" this
+        # page typed 50 into the price boxes and switched on filters nobody asked for.
+        "browse": "scroll",
+        # What an ad's own page says when the seller listed it with Facebook's vehicle form.
+        "listing_kind_marks": {"vehicles": ("About this vehicle",)},
     },
 }
 
@@ -326,11 +343,22 @@ def build_search_request(url: str, instruction: str = "") -> SearchRequest:
     except Exception as exc:
         log.debug("search-term heal skipped: %s", exc)
 
+    # Facebook: someone who wants "vehicles" or "cars" in general picks the Vehicles category.
+    # The word "cars" typed into the search box also finds toy cars, car seats and CDs by
+    # The Cars - a quarter of one day's ad reads went to items under $100.
+    if category is None and site == "facebook" and _GENERAL_VEHICLES_RE.fullmatch(terms_clean or ""):
+        category = "vehicles"
+
     return SearchRequest(
         terms=terms_clean, zip=zip5, radius=radius,
         price_min=price_min, price_max=price_max,
         purveyor=purveyor, sort=sort, category=category, site=site,
     )
+
+
+_GENERAL_VEHICLES_RE = re.compile(
+    r"(?:used[ ]+)?(?:vehicles?|cars?|autos?|automobiles?|cars?[ ]*(?:and|&)[ ]*trucks?|"
+    r"trucks?[ ]*(?:and|&)[ ]*cars?)", re.I)
 
 
 def _pause(lo: float = 0.25, hi: float = 0.7) -> None:
@@ -767,7 +795,7 @@ def _location_marker(page) -> str:
             "'button[aria-label*=\"location\" i], [aria-label*=\"set my location\" i], "
             "[role=button][aria-label*=\"location\" i]');"
             " return b ? (b.getAttribute('aria-label')||b.innerText||'').trim() : ''; }")
-        return (t or "").strip()[:60]
+        return (t or "").strip()[:110]
     except Exception:
         return ""
 
@@ -893,7 +921,8 @@ def can_fully_drive(req: "SearchRequest", hint: dict) -> bool:
     # dropped the category on the floor — cat=boo became cat=sss, and a MacGregor SAILBOAT watch
     # searched all of craigslist and found golf clubs. A dropped category is as wrong as a
     # dropped location or price, and is now refused on the same terms.
-    if req.category and not hint.get("category_link"):
+    if req.category and not hint.get("category_link") \
+            and (req.category or "").lower() not in (hint.get("category_items") or {}):
         return False
     # Something must be drivable at all (terms, a category to click, a location, or a price).
     return bool(req.terms or (req.category and hint.get("category_link"))
@@ -936,6 +965,247 @@ def click_category(page, category: str, hint: dict) -> bool:
         return False
 
 
+# A control this app has never been watched working is tried twice and then left alone until
+# the app restarts: clicking at a dialog that will not cooperate, every few minutes, all day,
+# is not what a person does.
+_GIVE_UP_AFTER = 2
+_FAILS: dict = {}
+
+
+def _gave_up(key) -> bool:
+    return _FAILS.get(key, 0) >= _GIVE_UP_AFTER
+
+
+def _failed(key, what: str) -> None:
+    _FAILS[key] = _FAILS.get(key, 0) + 1
+    if _FAILS[key] >= _GIVE_UP_AFTER:
+        log.info("%s did not work %d times - leaving it alone until the app restarts",
+                 what, _FAILS[key])
+
+
+def category_spec(req, hint: dict | None) -> dict | None:
+    """The site's own category item for this request ({"label", "id"}), or None."""
+    return ((hint or {}).get("category_items") or {}).get(
+        (getattr(req, "category", "") or "").lower())
+
+
+def in_category(url: str, spec: dict | None) -> bool:
+    """Is this address the site's category feed described by `spec`?"""
+    u = url or ""
+    if not spec or "category_id=" not in u:
+        return False
+    return bool(spec.get("id") and str(spec["id"]) in u) \
+        or ("query=" + str(spec.get("label", "")).lower()) in u.lower()
+
+
+def click_category_item(page, req, hint: dict | None = None) -> bool:
+    """Pick the site's own category beside the results, the way a person narrows a search.
+    True when the page is in that category (already, or after the click). A click that lands
+    anywhere else is undone. Never raises."""
+    try:
+        if hint is None:
+            hint = hints_for(getattr(page, "url", "") or "")
+        spec = category_spec(req, hint)
+        if not spec:
+            return False
+        if in_category(page.url or "", spec):
+            return True
+        key = ("category", _host(page.url or ""), (req.category or "").lower())
+        if _gave_up(key):
+            return False
+        what = f"Picking the {spec['label']!r} category"
+        link = _first_visible(page, f'a[href*="category_id={spec["id"]}"]')
+        if link is None:
+            cand = page.get_by_role("link", name=spec["label"], exact=True).first
+            if cand.count() > 0 and cand.is_visible():
+                link = cand
+        if link is None:
+            log.info("Human category: no %r item beside these results", spec["label"])
+            _failed(key, what)
+            return False
+        before = page.url or ""
+        _pause(0.4, 0.9)
+        if not _human_click(page, link, 5_000):
+            _failed(key, what)
+            return False
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if in_category(page.url or "", spec):
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=8_000)
+                except Exception:
+                    pass
+                log.info("Human category: picked %r", spec["label"])
+                return True
+            time.sleep(0.25)
+        if (page.url or "") != before:
+            log.info("Human category: %r led somewhere else (%s) - going back",
+                     spec["label"], (page.url or "")[:90])
+            try:
+                page.go_back(timeout=15_000, wait_until="domcontentloaded")
+            except Exception:
+                pass
+        else:
+            log.info("Human category: clicked %r but the page did not change", spec["label"])
+        _failed(key, what)
+        return False
+    except Exception as exc:
+        log.debug("category item click failed: %s", exc)
+        return False
+
+
+_WITHIN_RE = re.compile(r"within[ ]+([0-9]+)[ ]*(mi|km)", re.I)
+
+
+def shown_radius(page):
+    """(number, "mi"|"km") from the site's own location control, or None when it does not say."""
+    m = _WITHIN_RE.search(_location_marker(page) or "")
+    return (int(m.group(1)), m.group(2).lower()) if m else None
+
+
+def radius_target(miles: int, options) -> int | None:
+    """The smallest radius the site offers that still covers `miles` (its largest otherwise)."""
+    opts = sorted(int(o) for o in (options or ()))
+    if not opts or not miles:
+        return None
+    return next((o for o in opts if o >= int(miles)), opts[-1])
+
+
+def _dialog_open(page, loc_hint: dict) -> bool:
+    try:
+        d = page.locator(loc_hint.get("dialog") or "[role=dialog]").first
+        return d.count() > 0 and d.is_visible()
+    except Exception:
+        return False
+
+
+def _close_dialog(page, loc_hint: dict) -> None:
+    """Leave no dialog behind: Escape (twice at most), then the dialog's own Close."""
+    try:
+        for _ in range(2):
+            if not _dialog_open(page, loc_hint):
+                return
+            page.keyboard.press("Escape")
+            _pause(0.4, 0.8)
+        if _dialog_open(page, loc_hint):
+            _click_button_by_label(page, "Close")
+    except Exception:
+        pass
+
+
+def set_radius(page, miles: int | None, hint: dict | None = None) -> bool:
+    """Set the site's search radius through its own location dialog: open it, open the Radius
+    box, click the choice, Apply. True when the location control then shows that radius (or
+    already did). Touches nothing unless the control can be read first. Never raises.
+
+    A watch asked for "within 50 miles of Burlington" and Facebook's control read "Within 100
+    mi" for days: more than half of every page was Seattle and Tacoma, measured and thrown
+    away afterwards."""
+    ok = False
+    loc_hint = {}
+    try:
+        if hint is None:
+            hint = hints_for(getattr(page, "url", "") or "")
+        loc_hint = (hint or {}).get("location") or {}
+        target = radius_target(miles or 0, (hint or {}).get("radius_options"))
+        if not target or not loc_hint.get("radius") or not loc_hint.get("open"):
+            return False
+        shown = shown_radius(page)
+        if not shown or shown[1] != "mi":
+            return False                       # cannot read the control: do not touch it
+        if shown[0] == target:
+            return True
+        key = ("radius", _host(page.url or ""))
+        if _gave_up(key):
+            return False
+        why = ""
+        opener = _first_visible(page, loc_hint["open"])
+        if opener is None:
+            why = "the location control is not on this page"
+        else:
+            _pause(0.3, 0.8)
+            _human_click(page, opener, 4_000)
+            try:
+                page.wait_for_selector(loc_hint["radius"], timeout=6_000, state="visible")
+            except Exception:
+                pass
+            combo = _first_visible(page, loc_hint["radius"])
+            if combo is None:
+                why = "its dialog showed no Radius box"
+            else:
+                _pause(0.5, 1.1)
+                _human_click(page, combo, 4_000)
+                _pause(0.6, 1.2)
+                pick = None
+                opts = page.get_by_role("option")
+                wanted = (f"{target} miles", f"{target} mile")
+                for i in range(min(opts.count(), 24)):
+                    try:
+                        text = " ".join((opts.nth(i).inner_text() or "").split()).lower()
+                    except Exception:
+                        continue
+                    if text in wanted:
+                        pick = opts.nth(i)
+                        break
+                if pick is None:
+                    why = f"the Radius box did not offer {target} miles"
+                else:
+                    _human_click(page, pick, 4_000)
+                    _pause(0.5, 1.1)
+                    if not _click_button_by_label(page, loc_hint.get("confirm") or "Apply"):
+                        why = "there was no Apply button"
+                    else:
+                        deadline = time.time() + 10.0
+                        while time.time() < deadline:
+                            if shown_radius(page) == (target, "mi"):
+                                ok = True
+                                break
+                            time.sleep(0.4)
+                        if not ok:
+                            why = "the location control did not change after Apply"
+        if ok:
+            log.info("Human radius: set to %d miles (was %d) in the site's location dialog",
+                     target, shown[0])
+        else:
+            log.info("Human radius: wanted %d miles, but %s - leaving it at %d",
+                     target, why, shown[0])
+            _failed(key, "Setting the search radius")
+        return ok
+    except Exception as exc:
+        log.debug("set_radius failed: %s", exc)
+        return False
+    finally:
+        if not ok and loc_hint:
+            _close_dialog(page, loc_hint)
+
+
+def settle_view(page, req, hint: dict | None = None) -> dict:
+    """Bring a results page to the watch's view through the site's own controls - radius,
+    category, newest first - skipping each one the page already shows. Used after typing a
+    search and after every in-place refresh. {"radius", "categorized", "sorted"}: True, False,
+    or None when that part does not apply."""
+    if hint is None:
+        hint = hints_for(getattr(page, "url", "") or "")
+    hint = hint or {}
+    out = {"radius": None, "categorized": None, "sorted": None}
+    if getattr(req, "radius", None) and (hint.get("location") or {}).get("radius") \
+            and hint.get("radius_options"):
+        out["radius"] = set_radius(page, req.radius, hint)
+    spec = category_spec(req, hint)
+    if spec:
+        out["categorized"] = click_category_item(page, req, hint)
+    if wants_newest_first(req) and hint.get("sort_newest"):
+        out["sorted"] = sort_newest_first(page, hint)
+        # The order must not cost the category. If it does, the order wins (it is what finds a
+        # new ad in minutes) and the category is given up on.
+        if out["categorized"] and not in_category(getattr(page, "url", "") or "", spec):
+            log.info("Human category: choosing the order dropped the %r category", spec["label"])
+            _failed(("category", _host(page.url or ""), (req.category or "").lower()),
+                    f"Keeping the {spec['label']!r} category with the newest-first order")
+            out["categorized"] = False
+    return out
+
+
 def apply_search_request(page, req: "SearchRequest", hint: dict | None = None) -> dict:
     """Realize a SearchRequest by DRIVING the page's own controls like a human: type the terms
     into the search box, then set location/price via the site's controls (inline sidebar for
@@ -971,8 +1241,15 @@ def apply_search_request(page, req: "SearchRequest", hint: dict | None = None) -
                 applied["located"] = True
             applied["filtered"] = req.price_min is not None or req.price_max is not None
 
-    # Sort last, on the results the search and location produced.
-    if wants_newest_first(req) and hint.get("sort_newest") and (
+    # Radius, category item and order, on the results the search and location produced.
+    if applied["searched"] and (hint.get("category_items") or hint.get("radius_options")):
+        view = settle_view(page, req, hint)
+        applied["categorized"] = bool(view["categorized"]) or applied["categorized"]
+        if view["sorted"] is not None:
+            applied["sorted"] = view["sorted"]
+        if view["radius"] is not None:
+            applied["radius"] = view["radius"]
+    elif wants_newest_first(req) and hint.get("sort_newest") and (
             applied["searched"] or applied["categorized"]):
         applied["sorted"] = sort_newest_first(page, hint)
 

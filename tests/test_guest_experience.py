@@ -173,7 +173,7 @@ def test_a_listings_age_is_read_from_the_page_or_its_date():
     now = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
     fb = "2006 Subaru Forester\nListed 7 weeks ago in Burlington, WASend seller a message"
     assert F.listing_age_minutes(details=fb, now=now) == 7 * 10080
-    assert F.listing_age_minutes(details="Listed an hour ago in Mount Vernon, WA", now=now) == 60
+    assert F.listing_age_minutes(details="Listed an hour ago in Mount Vernon, WA", now=now) == 61
     # The card BADGE is not a time (an ad wearing it said "Listed 5 hours ago" on its page).
     assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now) is None
     assert F.listing_age_minutes(title="Just listed $7,500 2012 Honda Civic", now=now,

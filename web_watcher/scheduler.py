@@ -831,6 +831,34 @@ def _in_quiet_hours(watch, now=None) -> bool:
         return False
 
 
+def _scripted_browse(page, harvest, should_stop) -> None:
+    """Look at a results page the way a person refreshing it does: take in the top, scroll a
+    few times. Nothing is decided by a model.
+
+    On a site whose search, category, radius and order were all set through its own controls
+    there is nothing left to explore, and the model sent to "explore" Facebook anyway spent up
+    to twelve steps a check typing 50 into the price boxes and switching on filters nobody
+    asked for (which then had to be detected and undone)."""
+    try:
+        harvest(page)
+        for i in range(random.randint(2, 4)):
+            if should_stop(page):
+                return None
+            for _ in range(random.randint(3, 6)):
+                page.mouse.wheel(0, random.randint(280, 520))
+                time.sleep(max(0.02, random.gauss(0.12, 0.04)))
+            if i and random.random() < 0.25:      # back up a little, as when re-reading a card
+                for _ in range(random.randint(1, 3)):
+                    page.mouse.wheel(0, -random.randint(120, 300))
+                    time.sleep(max(0.02, random.gauss(0.14, 0.05)))
+            time.sleep(max(0.5, random.gauss(1.2, 0.35)))
+            harvest(page)
+        should_stop(page)            # notes a security check met while scrolling
+    except Exception as exc:
+        log.debug("scripted browse stopped early: %s", exc)
+    return None
+
+
 def _run_agent_continuous_sweep(
     watch:   Watch,
     cfg:     AppConfig,
@@ -1084,11 +1112,17 @@ def _run_agent_continuous_sweep(
     if fb_safety.is_facebook(plan["start_url"]):
         steps = min(steps, fb_safety.SESSION_ACTION_CAP)
 
-    log.info("Continuous agent sweep %d for %r: style=%s start=%s (max_steps=%d)",
-             sweep_index, watch.name, plan["style"], plan["start_url"], steps)
+    from web_watcher import navigate as _N
+    scripted = bool(drove and _N.hints_for(plan["start_url"]).get("browse") == "scroll")
+    if scripted:
+        log.info("Continuous agent sweep %d for %r: the search is set through the site's own "
+                 "controls - scrolling it, no model browsing", sweep_index, watch.name)
+    else:
+        log.info("Continuous agent sweep %d for %r: style=%s start=%s (max_steps=%d)",
+                 sweep_index, watch.name, plan["style"], plan["start_url"], steps)
     _agent_result = None      # bound before the try so the challenge check below is safe
     try:
-        _agent_result = run_agent(
+        _agent_result = _scripted_browse(page, _harvest, _should_stop) if scripted else run_agent(
             page,
             instruction   = instruction,
             model         = model,
@@ -1232,6 +1266,14 @@ def _showing_our_results(page, req, section: str = "") -> bool:
                 return False
         elif kl == "dayssincelisted":
             return False
+    # In the site's own category feed for this watch the category IS the search: the keyword
+    # in the address is the category's name ("Vehicles"), not the word that was typed.
+    try:
+        from web_watcher import navigate as _N
+        if _N.in_category(cur, _N.category_spec(req, _N.hints_for(cur))):
+            return True
+    except Exception:
+        pass
     haystack = unquote_plus(f"{u.path}?{u.query}").lower()
     return all(t.lower() in haystack for t in req.terms.split() if t)
 
@@ -1295,7 +1337,9 @@ def _human_first_navigate(page, url: str, watch: Watch) -> bool:
                 setattr(page, "_ww_searched", True)   # the query is already in the page
                 # A refresh keeps whatever order the page had. If newest-first was lost on the
                 # way (the agent changing a filter), choose it again.
-                if N.wants_newest_first(req):
+                if hint.get("category_items") or hint.get("radius_options"):
+                    N.settle_view(page, req, hint)
+                elif N.wants_newest_first(req):
                     N.sort_newest_first(page, hint)
                 return True
         else:
@@ -1344,7 +1388,7 @@ def _human_first_navigate(page, url: str, watch: Watch) -> bool:
     # A dropped CATEGORY silently widens the watch to every section of the site — the same class
     # of failure as a dropped zip, and the one that put golf clubs in a sailboat watch. Verified
     # against what actually happened on the page, not against what we hoped was possible.
-    if req.category and not applied.get("categorized"):
+    if req.category and hint.get("category_link") and not applied.get("categorized"):
         log.info("Human-first nav on %s: category %r was not applied — falling back to the URL",
                  p.netloc, req.category)
         return False
@@ -1352,7 +1396,8 @@ def _human_first_navigate(page, url: str, watch: Watch) -> bool:
         log.info("Human-first nav on %s: location was not applied — falling back to the URL",
                  p.netloc)
         return False
-    if (req.price_min is not None or req.price_max is not None) and not applied.get("filtered"):
+    if ((req.price_min is not None or req.price_max is not None)
+            and not applied.get("filtered") and not hint.get("price_optional")):
         log.info("Human-first nav on %s: price filter was not applied — falling back to the URL",
                  p.netloc)
         return False
@@ -1509,6 +1554,117 @@ def _beyond_stated_radius(watch, listings: list) -> tuple:
         except Exception:
             near.append(l)
     return near, far
+
+
+_MEASURED_WORDS = frozenset((
+    "find any all a an the for me please show search watch look looking want wanted vehicle "
+    "vehicles car cars auto autos automobile automobiles priced price prices asking under below "
+    "less than max maximum up to no more and or of in near around within located location miles "
+    "mile mi radius listed posted last past minutes minute min mins hours hour hr hrs days day "
+    "newest first sorted sort by date recent recently new on at is are that which it its only "
+    "with from facebook marketplace dollars k every be should must not older").split())
+
+
+def _only_measured_criteria(watch) -> bool:
+    """True when the watch asks for nothing a model has to judge: a general kind of thing
+    ("vehicles") plus price, distance and how recently it was listed, all of which are measured.
+    "Manual transmission" or a make or model leaves a word over, and the model is asked."""
+    cached = getattr(watch, "_measured_only_cache", None)
+    if cached is not None:
+        return cached
+    result = False
+    try:
+        from web_watcher.cl_geo import state_abbr
+        text = f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}"
+        toks = re.findall("[A-Za-z]+", text)
+        left, i = [], 0
+        while i < len(toks):
+            low = toks[i].lower()
+            if low in ("of", "near", "in", "around"):
+                i += 1
+                while i < len(toks) and toks[i][:1].isupper():     # the town and its state
+                    i += 1
+                continue
+            if low not in _MEASURED_WORDS and not state_abbr(toks[i]):
+                left.append(low)
+            i += 1
+        result = bool(toks) and not left
+    except Exception:
+        result = False
+    try:
+        object.__setattr__(watch, "_measured_only_cache", result)
+    except Exception:
+        pass
+    return result
+
+
+def _watch_category(watch) -> str:
+    """The site category this watch's search belongs in ("vehicles"), or ""."""
+    cached = getattr(watch, "_category_cache", None)
+    if cached is not None:
+        return cached
+    cat = ""
+    try:
+        from web_watcher import navigate as _N
+        for u in (getattr(watch, "urls", None) or []):
+            cat = _N.build_search_request(u, getattr(watch, "instruction", "") or "").category or ""
+            if cat:
+                break
+    except Exception:
+        cat = ""
+    try:
+        object.__setattr__(watch, "_category_cache", cat)
+    except Exception:
+        pass
+    return cat
+
+
+def _site_lists_it_as(watch, l) -> str:
+    """The kind of thing the SITE says this listing is, read off the ad's own page, when that
+    is the kind this watch is for ("vehicles"); "" otherwise or when the ad is unread.
+
+    A seller who uses Facebook's vehicle form gets an "About this vehicle" block on the ad. On
+    2026-12-07 the model called six such ads "not a vehicle" or a "toy model" - a 2017 Jeep
+    Renegade, a 2014 Civic, a 2012 Audi A4, a 2016 Focus, a 1999 Forester, a 1997 F-150 - and
+    their owner never heard about them."""
+    try:
+        from web_watcher import navigate as _N
+        cat = _watch_category(watch)
+        if not cat:
+            return ""
+        marks = (_N.hints_for(getattr(l, "url", "") or "").get("listing_kind_marks") or {}).get(cat) or ()
+        body = (getattr(l, "details", "") or "").lower()
+        return cat if body and any(m.lower() in body for m in marks) else ""
+    except Exception:
+        return ""
+
+
+def _settled_without_a_model(watch, listings: list) -> set:
+    """Keys of the listings whose verdict needs no model: the site says they are the kind of
+    thing the watch is for, and everything else the watch asks is measured (price and radius
+    were screened before this point; age is checked when the alert is sent)."""
+    done: set = set()
+    try:
+        if not listings or not _only_measured_criteria(watch):
+            return done
+        threshold = int(getattr(watch, "min_rating", 0) or 3)
+        cap = _price_cap_for(watch)
+        for l in listings:
+            val = _listing_price_value(l)
+            if cap is not None and val is not None and val > cap * (1 + _PRICE_TOLERANCE):
+                continue                      # over budget is never settled as a match
+            if _site_lists_it_as(watch, l):
+                l.rating = max(4, threshold)
+                l.judge_reason = _facts_reason(watch, l)
+                done.add(l.key)
+        if done:
+            log.info("Continuous watch %r: %d listing(s) are %s by the site's own listing form - "
+                     "price, distance and age are measured, no model asked",
+                     watch.name, len(done), _watch_category(watch))
+    except Exception as exc:
+        log.debug("measured-only verdicts skipped: %s", exc)
+        return set()
+    return done
 
 
 _UNPLACED_TOWNS: set = set()
@@ -2334,7 +2490,10 @@ def _process_sweep_listings(
     # keeping all fresh listings, so a judge hiccup never silently drops real finds.
     matched = fresh
     if fresh and (watch.judgment_prompt or (watch.instruction or "").strip()):
-        matched = _filter_listings_by_judgment(fresh, watch, cfg)
+        settled = _settled_without_a_model(watch, fresh)
+        rest = [l for l in fresh if l.key not in settled]
+        judged = {l.key for l in (_filter_listings_by_judgment(rest, watch, cfg) if rest else [])}
+        matched = [l for l in fresh if l.key in settled or l.key in judged]
     matched_keys = {l.key for l in matched}
     # Persist keyword- and out-of-area-dropped listings too (non-match), so they're recorded, not lost.
     fresh = fresh + kw_dropped + geo_dropped
@@ -2604,6 +2763,12 @@ def _keyword_prefilter(listings: list, watch: Watch) -> tuple[list, list]:
         price = getattr(l, "price_value", None)
         if price is None:
             price = (getattr(l, "attributes", None) or {}).get("price_value")
+        # A card fresh off the page has only its price TEXT ("$13,500"): the number is worked
+        # out later, when the listing is stored. Without reading the text here this gate never
+        # fired on a live check - on 2026-12-07 not once, while ten over-budget ads were opened
+        # and read and 89 were left for the model to turn down.
+        if price is None:
+            price = _listing_price_value(l)
         # A "$12,345" / "$99,999" / "$0" isn't a price — it's "make me an offer". Treat it as
         # UNKNOWN so an under-budget make-offer post isn't binned as over budget.
         if is_placeholder_price(price):
@@ -3165,6 +3330,7 @@ def _verify_kept_listings(kept: list, watch: Watch, cfg: AppConfig, threshold: i
     return confirmed + over_cap
 
 
+_KIND_WORDS_RE = re.compile("toy|mismatch|not[ ]+(?:a[ ]+)?vehicle|wrong[ ]+(?:item|kind|type)", re.I)
 _VET_UNSURE_RE = re.compile(
     r"unclear|cannot (?:determine|tell|verify)|can't (?:determine|tell|verify)|not sure|"
     r"unable to|insufficient|hard to say|would need", re.I)
@@ -3293,6 +3459,11 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
         body, seller = split_seller_details((getattr(l, "details", "") or "").strip())
         body = body[:1500]
         facts = _measured_facts(watch, l)
+        kind = _site_lists_it_as(watch, l)
+        if kind:
+            facts["lines"].append(
+                f"ITEM TYPE (from the site's own listing form): {kind} - this is settled; do not "
+                "reject it as some other kind of thing")
         content = (f"WATCH CRITERIA: {criteria}\n\nLISTING\nTITLE: {l.title}\n"
                    f"PRICE: {l.price or '(none shown)'}\n"
                    + "".join(f"{line}\n" for line in facts["lines"])
@@ -3341,6 +3512,12 @@ def _boundary_vet(watch, l, cfg, db_path, run_ts):
                      reason[:70], "; ".join(facts["lines"]) or "nothing measurable")
             ok = True
             line = f"deal {max(deal, 3)}/5, scam risk {scam} — meets the watch's distance and age limits"
+        if (not ok and kind and not bool(d.get("match")) and scam != "high"
+                and not facts["too_far"] and not facts["too_old"]
+                and (_NOT_THE_THING_RE.search(reason) or _KIND_WORDS_RE.search(reason))):
+            log.info("   vet said %r, but the site lists it as %s - keeping it", reason[:70], kind)
+            ok = True
+            line = f"deal {max(deal, 3)}/5, scam risk {scam} — listed on the site as a vehicle"
         try:
             record_observation(watch.id or watch.name, watch.name, l.key, run_ts,
                                matched=ok,

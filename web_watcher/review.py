@@ -178,6 +178,33 @@ _EMPTY_MAX = 2          # an "answer" this short is not an answer
 _LONG_REPLY = 3_000     # a wall of text in a chat window
 
 
+# An ALERT is something the app sent on its own, not an answer. A model asked to review two
+# hundred of them reviews their wording (18 of 24 findings one night: icon colours, repeated
+# phrases, one car's score against another's). The one thing worth knowing about an alert is
+# whether it contradicts itself, and a rule can see that.
+_ALERT_NO_RE = re.compile(
+    "too (?:high|far|old|expensive|low|cheap)|over budget|out of range|outside|exceeds|"
+    "not a |not within|not under|mismatch", re.I)
+
+
+def is_alert(text: str) -> bool:
+    return "New match:" in (text or "") or "more new listings this sweep" in (text or "")
+
+
+def alert_reason(text: str) -> str:
+    """The reason line of an alert: what sits between its title line and its "Vet:" line."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        if "New match:" in ln:
+            got = []
+            for nxt in lines[i + 1:]:
+                if nxt.startswith("Vet:") or "Open listing" in nxt or "Facebook Marketplace" in nxt:
+                    break
+                got.append(nxt)
+            return " ".join(got)
+    return ""
+
+
 def scan_mechanical(turns: list[dict]) -> list[dict]:
     """The findings a regex can be certain about. Cheap, deterministic, and run every time —
     these ground the report so it isn't only a model's opinion."""
@@ -192,6 +219,17 @@ def scan_mechanical(turns: list[dict]) -> list[dict]:
         text = t["content"]
         if t["role"] != "assistant":
             continue
+
+        if is_alert(text):
+            why = alert_reason(text)
+            if why and _ALERT_NO_RE.search(why):
+                add("medium", "alert_says_no",
+                    f"An alert went out as a match while its own reason line says it is not one "
+                    f"({why[:70]!r}).",
+                    [t["id"]],
+                    f"{t['thread']} thread - open that listing in Results and see which check "
+                    "let it through.",
+                    "The reason shown on an alert must come from the verdict that sent it.")
 
         tags = _HTML_TAG_RE.findall(text)
         if tags:
@@ -262,6 +300,11 @@ _REVIEW_SYSTEM = (
     "- It repeated itself, went in circles, or asked for something already given.\n"
     "- It gave a confusing, malformed, or hard-to-read answer.\n"
     "- The person sounded confused, frustrated, or had to repeat themselves — a strong signal.\n\n"
+    "The alerts the app sends on its own are checked separately and are NOT in this log; do not "
+    "comment on their absence.\n\n"
+    "DELIBERATE, never a finding: asking the person to confirm before deleting, stopping, pausing "
+    "or changing a watch, even when they asked for exactly that; describing a watch back and "
+    "waiting for a yes before creating it.\n\n"
     "Do NOT report: correct answers you merely dislike, style preferences, or anything you are "
     "guessing about. If a turn is fine, say nothing about it. An empty findings list is a valid, "
     "GOOD result — do not invent problems to seem useful.\n\n"
@@ -385,7 +428,10 @@ def review_chats(cfg=None, since: Optional[float] = None, model: str = "",
     say(f"mechanical scan: {len(mech)} finding(s)")
 
     model = model or resolve_review_model(cfg)
-    chunks = _chunks(turns)
+    talk = [t for t in turns if not (t["role"] == "assistant" and is_alert(t["content"]))]
+    if len(talk) != len(turns):
+        say(f"{len(turns) - len(talk)} alert(s) checked by rule; {len(talk)} message(s) for the model")
+    chunks = _chunks(talk)
     say(f"reading with {model} — {len(chunks)} chunk(s), no time limit")
 
     judged: list[dict] = []

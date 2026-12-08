@@ -106,7 +106,10 @@ def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
     blob = f"{title or ''}\n{details or ''}"
     m = _AGO_RE.search(blob)
     if m:
-        return _count(m.group(1)) * _unit_minutes(m.group(2)) + since_read
+        unit = _unit_minutes(m.group(2))
+        # "1 hour ago" is what a site shows from the 60th minute to the 119th: MORE than an
+        # hour. Counted as exactly 60 it passed a 60-minute limit (6 of one day's 51 alerts).
+        return _count(m.group(1)) * unit + (1 if unit == 60 else 0) + since_read
     # "Listed just now" in the ad's own text is a time. A "Just listed" BADGE on the card is
     # not: Facebook keeps it up for hours (an ad wearing it said "Listed 5 hours ago" on its
     # own page). It counts only when the caller's limit is a day or more (trust_badge).

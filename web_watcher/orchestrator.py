@@ -56,6 +56,42 @@ _CYCLE_IDLE = 8
 _GAP_SPREAD = 3.0
 
 
+# A watch whose owner asked for listings minutes old ("listed within the last 60 minutes") is
+# checked on a tight clock: about its configured interval from the START of one check to the
+# start of the next. The 1x-3x spread above turned "every 5 minutes" into 10 to 20 once the
+# check's own length was added, and a third of each hour's new ads were first seen too late.
+_FRESH_LIMIT_MIN = 180
+_FRESH_SPREAD = (0.8, 1.25)
+_FRESH_BREATH_S = 60.0        # at least this long between the end of a check and the next
+
+
+def _minutes_matter(topic) -> bool:
+    try:
+        from web_watcher.scheduler import _watch_max_age
+        limit = _watch_max_age(topic)
+        return limit is not None and limit <= _FRESH_LIMIT_MIN
+    except Exception:
+        return False
+
+
+def _draw_gap(topic) -> float:
+    """Seconds this topic waits before its next check."""
+    floor = max(1, topic.continuous_idle_seconds)
+    if _minutes_matter(topic):
+        return floor * random.uniform(*_FRESH_SPREAD)
+    return floor * random.uniform(1.0, _GAP_SPREAD)
+
+
+def _gap_counts_from(topic, st: dict, gap: float):
+    """The moment (monotonic) the gap is measured from: the end of the last check, or - for a
+    watch where minutes matter - its start, never leaving less than a breath after its end."""
+    last = st.get("last_serviced")
+    started = st.get("last_started")
+    if last is not None and started is not None and _minutes_matter(topic):
+        return max(started, last + _FRESH_BREATH_S - gap)
+    return last
+
+
 class Orchestrator:
     """One driver servicing all active topics. Owned by ServiceManager, opt-in."""
 
@@ -190,12 +226,12 @@ class Orchestrator:
                 # watch in the rotation it re-swept on a perfect metronome — 15:00 after the
                 # last one, every time. The floor is now the LOWER bound of a randomised gap
                 # (1×–3× configured), so a 5-minute setting means "somewhere between 5 and 15
-                # minutes", never below what the watch asked for.
-                last = st.get("last_serviced")
-                floor = max(1, topic.continuous_idle_seconds)
+                # minutes", never below what the watch asked for. A watch that asks for
+                # listings minutes old is the exception: see _draw_gap / _gap_counts_from.
                 gap = st.get("gap")
                 if gap is None:
-                    gap = st["gap"] = floor * random.uniform(1.0, _GAP_SPREAD)
+                    gap = st["gap"] = _draw_gap(topic)
+                last = _gap_counts_from(topic, st, gap)
                 if last is not None and (time.monotonic() - last) < gap:
                     if self._idle(min(gap, 15)):
                         break
@@ -205,6 +241,7 @@ class Orchestrator:
                 self._note("decision", self._decision_line(topic, st), watch=topic.name)
                 self._current = topic.name
                 sweep_index = st.get("services", 0)
+                st["last_started"] = time.monotonic()
 
                 try:
                     if topic.autonomous:

@@ -750,6 +750,7 @@ def create_app(manager: "ServiceManager", remote_gate: bool = False) -> FastAPI:
                 "continuous_idle_seconds":     w.continuous_idle_seconds,
                 "continuous_search_variation": w.continuous_search_variation,
                 "continuous_max_alerts":       w.continuous_max_alerts,
+                "older_finds":                 w.older_finds,
                 "use_login_profile":           w.use_login_profile,
                 # From the MERGED runtime (scheduler thread OR orchestrator service) — the
                 # scheduler-only flag said False while the orchestrator was mid-sweep on the
@@ -1307,6 +1308,27 @@ def create_app(manager: "ServiceManager", remote_gate: bool = False) -> FastAPI:
             "drivetrain": drivetrain, "min_year": min_year, "max_price": max_price,
             "max_mileage": max_mileage, "limit": limit,
         })
+
+    @app.post("/api/watches/{watch_name}/older_finds")
+    def set_older_finds(watch_name: str, body: dict):
+        """The person's answer to "want older finds too?" (older_finds.py). Saves it on the
+        watch and sends the reply - with what is waiting, on a yes. No scheduler reload: the
+        setting is read when it is needed, and a reload would re-open the watch's browser.
+        Body: {on: bool}."""
+        from web_watcher.config import load, save, lock as _cfg_lock
+        from web_watcher import older_finds
+        on = bool(body.get("on"))
+        with _cfg_lock():
+            cfg = load()
+            watch_name = _resolve_watch_name(watch_name, cfg) or watch_name
+            w = next((x for x in cfg.watches if x.name == watch_name), None)
+            if w is None:
+                raise HTTPException(404, detail=f"Watch {watch_name!r} not found")
+            w.older_finds = on
+            save(cfg)
+        sent = older_finds.answer(watch_name, on, cfg)
+        log.info("Older finds for %r: %s (%d sent now)", watch_name, "yes" if on else "no", sent)
+        return {"ok": True, "name": watch_name, "older_finds": on, "sent": sent}
 
     @app.post("/api/watches/{watch_name}/antikeyword")
     def add_antikeyword(watch_name: str, body: dict, bg: BackgroundTasks):
@@ -4714,7 +4736,10 @@ Output STRICT JSON, no prose, no markdown:
                UPDATE the EXACT existing name). Optional per-watch fields when the user
                asked for them: "min_rating" (1-5 alert threshold — set it when they talk
                about how many / how good the alerts should be), "keywords" (must-include
-               words), "antikeywords" (exclude words). On an UPDATE, INCLUDE the field you
+               words), "antikeywords" (exclude words), "older_finds" (true / false: also
+               send, together every few hours, matches the site only showed after they were
+               past the watch's age limit - set it when they say they do or don't want those
+               older ones). On an UPDATE, INCLUDE the field you
                are changing even if it's the only change. COUNT the items before you
                answer: if the user named two things, a one-element list is WRONG. ] | null,
   "watch_actions": [ {"action": "start|stop|enable|disable|delete", "name": "..."} ] | null,

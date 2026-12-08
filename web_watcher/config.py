@@ -249,6 +249,10 @@ class Watch(BaseModel):
     continuous_idle_seconds:  int = 45   # pause between sweeps (interruptible)
     continuous_search_variation: bool = True  # rotate sort/price each sweep to fight the feed algorithm
     continuous_max_alerts: int = 8       # cap new-listing alerts per sweep (rest summarised)
+    # Matches the site only showed once they were past the watch's age limit ("listed within
+    # 60 minutes" but first shown at 9 hours old): None = not asked yet, True = send them in a
+    # roundup every few hours, False = never. See older_finds.py.
+    older_finds: bool | None = None
 
     # Use the persistent login browser profile (for sites that require sign-in, e.g. Facebook)
     use_login_profile: bool = False

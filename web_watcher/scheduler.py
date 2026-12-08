@@ -859,6 +859,30 @@ def _scripted_browse(page, harvest, should_stop) -> None:
     return None
 
 
+def _older_finds_at_sweep_start(watch, cfg) -> None:
+    """Older finds (older_finds.py): note that the watch is checking, then ask its one-time
+    question or send its roundup if one is due. Never in quiet hours: callers return first."""
+    try:
+        from web_watcher import older_finds
+        older_finds.note_sweep(watch.name)
+        older_finds.deliver(watch, cfg)
+    except Exception as exc:
+        log.debug("older finds at sweep start failed for %r: %s", getattr(watch, "name", ""), exc)
+
+
+def _keep_older_find(watch, l, age, limit) -> None:
+    """A match over the watch's age limit: hand it to older_finds, which keeps it only when the
+    site showed it late (the watch has been checking steadily) and the person has not said no."""
+    try:
+        if _measured_facts(watch, l).get("too_far"):
+            return
+        from web_watcher import older_finds
+        title, price = _clean_title_price(l)
+        older_finds.consider(watch, l.key, l.url or "", title, price, age, limit)
+    except Exception as exc:
+        log.debug("older find not kept for %r: %s", getattr(l, "key", ""), exc)
+
+
 def _run_agent_continuous_sweep(
     watch:   Watch,
     cfg:     AppConfig,
@@ -879,6 +903,7 @@ def _run_agent_continuous_sweep(
                  "(resumes after ~%02d:00)", watch.name, int(_quiet_window_today()[1]))
         return
     _yield_gpu_to_others(watch, cfg, stop_event)
+    _older_finds_at_sweep_start(watch, cfg)
 
     from web_watcher.agent import run_agent
 
@@ -1433,6 +1458,7 @@ def _run_continuous_sweep(
         return -1                     # 'couldn't run' — must not feed the blind-scraper streak
 
     _yield_gpu_to_others(watch, cfg, stop_event)
+    _older_finds_at_sweep_start(watch, cfg)
     run_ts   = datetime.now(timezone.utc).isoformat()
     # Self-heal the URL's location from the watch instruction (fixes an existing watch whose
     # stored craigslist/eBay URL points at the wrong region), then apply the sweep variation.
@@ -1851,6 +1877,12 @@ def _drip_unalerted(watch, cfg, db_path, run_ts: str) -> int:
                     if _age is None or (_age > _limit and not freshness.hour_rounded_edge(
                             _limit, "", r.get("details") or "", r.get("title") or "",
                             read_at=r.get("first_seen") or "")):   # unknown is not recent
+                        if _age is not None:
+                            _old = Listing(key=r["listing_key"], url=r.get("url") or "",
+                                           title=r.get("title") or "",
+                                           price=r.get("price_text") or "")
+                            _old.details = r.get("details") or ""
+                            _keep_older_find(watch, _old, _age, _limit)
                         mark_alerted(watch.id or watch.name, r["listing_key"], db_path=db_path)
                         _retired += 1
                     else:
@@ -3672,6 +3704,7 @@ def _alert_new_listings(
                 log.info("Not alerting %r - listed %s ago, older than this watch's %s limit",
                          (l.title or "")[:60], freshness.describe(_age),
                          freshness.describe(_max_age))
+                _keep_older_find(watch, l, _age, _max_age)
                 _mark_seen(l)
                 try:
                     from web_watcher.storage import mark_alerted as _retire

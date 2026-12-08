@@ -395,6 +395,14 @@ class TelegramBridge:
                 return
             # A long, clearly-unrelated reply — they moved on; drop the offer, chat normally.
 
+        # A bare yes / no typed back to the one-time "want older finds too?" question.
+        older = _older_question_for(to)
+        if older and (_is_affirmative(text) or _is_negative(text) or _OLDER_YES_RE.match(text)):
+            self._typing(to)
+            if not self._answer_older(older, not _is_negative(text)):
+                self._send("I couldn't save that just now - try again in a moment.", to)
+            return
+
         # "That's not a match" — remove the last match we showed this chat, no button needed.
         if _NOT_A_MATCH_RE.search(text):
             last = self._last_listing.get(to)
@@ -848,6 +856,11 @@ class TelegramBridge:
             log.warning("Telegram: ignoring button from unauthorized chat %s", chat)
             return
 
+        # "Want older finds too?" - asked once per watch (older_finds.py).
+        if data.startswith("older:"):
+            self._handle_older_callback(cb, str(chat), data)
+            return
+
         # Tappable watches: details card / start / stop.
         if data.startswith("wdet:") or data.startswith("wact:"):
             self._handle_watch_callback(cb, str(chat), data)
@@ -1204,6 +1217,40 @@ class TelegramBridge:
             return w
         except Exception:
             return None
+
+    def _handle_older_callback(self, cb: dict, chat: str, data: str) -> None:
+        """'older:y:<token>' / 'older:n:<token>' from the one-time older-finds question. Only
+        the watch's owner (or the admin) answers it; the buttons are taken off once answered."""
+        from web_watcher.notify import watch_for_brief
+        from web_watcher import older_finds
+        _, yn, tok = (data.split(":", 2) + ["", ""])[:3]
+        name = watch_for_brief(tok)
+        entry = older_finds._state().get(name or "", {})
+        if not name or (str(entry.get("owner") or "") not in ("", chat)
+                        and chat != str(self.chat_id)):
+            self._answer_callback(cb.get("id"), "That question has expired.")
+            return
+        self._answer_callback(cb.get("id"), "Saved.")
+        msg = cb.get("message") or {}
+        try:
+            httpx.post(f"{TELEGRAM_API}/bot{self.bot_token}/editMessageReplyMarkup",
+                       json={"chat_id": chat, "message_id": msg.get("message_id"),
+                             "reply_markup": {"inline_keyboard": []}}, timeout=10.0)
+        except Exception:
+            pass
+        if not self._answer_older(name, yn == "y"):
+            self._send("I couldn't save that just now - try again in a moment.", chat)
+
+    def _answer_older(self, watch_name: str, yes: bool) -> bool:
+        """Save the answer through the app, which also sends the reply (and, on a yes, the
+        finds that are waiting)."""
+        try:
+            r = httpx.post(f"{self.dashboard_url}/api/watches/{quote(watch_name)}/older_finds",
+                           json={"on": bool(yes)}, timeout=30.0)
+            return r.status_code < 300
+        except Exception as exc:
+            log.warning("Telegram: older-finds answer for %r failed: %s", watch_name, exc)
+            return False
 
     def _handle_watch_callback(self, cb, chat: str, data: str) -> bool:
         """wdet:<i> → details card with Start/Stop; wact:<op>:<i> → do it. True if handled."""
@@ -1665,6 +1712,19 @@ def _is_affirmative(text: str) -> bool:
     """Is this a plain yes to the proposal we're holding? Deliberately strict — a message that
     merely STARTS with 'ok' but goes on to say something else is a new request, not a yes."""
     return bool(_YES_RE.match(text or ""))
+
+
+_OLDER_YES_RE = re.compile(r"^\s*(?:yes|yeah|yep|sure|ok|okay)?[\s,]*(?:please|send (?:them|em|'em)"
+                           r"(?: please)?|sure thing)\b[\s.!]*$", re.I)
+
+
+def _older_question_for(chat: str) -> str:
+    """The watch whose one-time older-finds question this chat has open, or ""."""
+    try:
+        from web_watcher import older_finds
+        return older_finds.open_question(chat)
+    except Exception:
+        return ""
 
 
 def _is_negative(text: str) -> bool:

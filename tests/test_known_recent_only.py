@@ -220,5 +220,6 @@ def test_a_match_read_after_its_first_check_can_still_be_sent(monkeypatch, tmp_p
     monkeypatch.setattr("web_watcher.storage.unalerted_matches", lambda *a, **k: rows)
     n = sch._drip_unalerted(_watch(), NS(notifications=NS()), tmp_path, "2026-12-07T17:00:00")
     assert n == 1 and len(sent) == 1 and "Subaru outback" in sent[0]
-    assert "(listed 22 minutes ago)" in sent[0]
+    # Seen ten minutes before it went out: the alert says when.
+    assert "(listed 22 minutes ago; I first saw it at " in sent[0]
     assert "stale" in retired

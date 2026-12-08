@@ -3465,6 +3465,29 @@ def _edge_age_note(age_minutes, url: str = "") -> str:
     return f"listed about {said} ago; {site} only just started showing it"
 
 
+_SPOTTED_NOTE_MIN = 10.0
+
+
+def _spotted_note(l, now=None) -> str:
+    """'I first saw it at 2:16 PM', for an alert going out well after the Watcher first saw the
+    ad (one read from the backlog, or held across a restart), so the person can tell it was
+    seen then and not just now. "" when it is going out within minutes, as most do."""
+    seen = getattr(l, "_read_at", "") or ""
+    if not seen:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(seen).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        if (now - dt).total_seconds() / 60.0 < _SPOTTED_NOTE_MIN:
+            return ""
+        from web_watcher.older_finds import clock
+        return f"I first saw it at {clock(dt.timestamp())}"
+    except Exception:
+        return ""
+
+
 def _measured_facts(watch, l) -> dict:
     """What can be MEASURED about a listing against its watch: how far it is, how old it is.
 
@@ -3755,13 +3778,16 @@ def _alert_new_listings(
         # Keep the summary RAW here — each notification channel escapes for its own format
         # (email HTML, Telegram HTML). Pre-escaping here caused Telegram to double-escape.
         title, price = _clean_title_price(l)
+        _spotted = _spotted_note(l)
         if _m.get("edge_age"):
-            title += f" ({_edge_age_note(_m['age'], l.url)})"
+            title += f" ({_edge_age_note(_m['age'], l.url)}{'; ' + _spotted if _spotted else ''})"
             log.info("Alerting %r as an edge case - the site says only 'about %s ago', which "
                      "can still be inside this watch's %s limit", (l.title or "")[:60],
                      freshness.describe(_m["age"]), freshness.describe(_max_age))
         elif _m.get("age") is not None:
-            title += f" (listed {freshness.describe(_m['age'])} ago)"
+            title += f" (listed {freshness.describe(_m['age'])} ago{'; ' + _spotted if _spotted else ''})"
+        elif _spotted:
+            title += f" ({_spotted})"
         rating = getattr(l, "rating", None)
         why    = _html.unescape(getattr(l, "judge_reason", "") or "")
         if why and _reads_as_rejection(why):

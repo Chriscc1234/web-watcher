@@ -11,6 +11,10 @@ answer, and if yes send them together every few hours, apart from the new ones.
   deliver           at sweep start: the one-time question, or a roundup when one is due
   answer            the person's yes / no (button or typed), saved on the watch
   open_question     the watch a chat's bare "yes" / "no" would answer, if any
+  clock             a time as people say it ("2:16 PM"), for "first shown to me at ..."
+
+Every find says when the Watcher first saw it, so a late one is plainly the site's doing. An
+unanswered question gets ONE follow-up a day later, then is never raised again.
 
 A find counts as "shown late" only while the watch has been checking without a break for half
 an hour: after a restart or the night pause, old ads are old because nobody was looking, and
@@ -44,6 +48,8 @@ _KEEP_S = 12 * 3600         # a pending find not sent in this long is dropped
 _MAX_PENDING = 10
 _ROUNDUP_EVERY_S = 3 * 3600
 _QUESTION_OPEN_S = 6 * 3600  # a typed bare "yes" answers the question for this long
+_FOLLOW_UP_AFTER_S = 20 * 3600   # one follow-up to an unanswered question, a day later
+_ASK_HOURS = (9, 20)             # questions only between 9 AM and 8 PM local
 _PREFIX = "older:"
 
 
@@ -150,6 +156,13 @@ def _describe(minutes: float) -> str:
     return "an hour" if said == "1 hour" else said
 
 
+def clock(ts: float) -> str:
+    """2:16 PM - a local time as people say it (no leading zero, no seconds)."""
+    from datetime import datetime
+    d = datetime.fromtimestamp(float(ts))
+    return f"{d.hour % 12 or 12}:{d.minute:02d} {'AM' if d.hour < 12 else 'PM'}"
+
+
 def _age_now(p: dict, now: float) -> float:
     return float(p.get("age") or 0) + max(0.0, now - float(p.get("seen") or now)) / 60.0
 
@@ -189,7 +202,10 @@ def _site(items: list) -> str:
 def question_text(watch_name: str, items: list, limit_words: str, now: float) -> str:
     n = len(items)
     many = n != 1
-    return (f"{watch_name}\n\n{_site(items)} just showed me {n} listing{'s' if many else ''} "
+    first = min(float(p.get("seen") or now) for p in items)
+    shown = (f"{_site(items)} just showed me" if now - first < 10 * 60
+             else f"Since {clock(first)} {_site(items)} has shown me")
+    return (f"{watch_name}\n\n{shown} {n} listing{'s' if many else ''} "
             f"that match{'' if many else 'es'} but {'were' if many else 'was'} listed "
             f"{_span(items, now)} ago. That's older than your {limit_words}, because "
             f"{_site(items)} didn't show {'them' if many else 'it'} any sooner.\n\n"
@@ -197,17 +213,27 @@ def question_text(watch_name: str, items: list, limit_words: str, now: float) ->
             "the new ones.")
 
 
+def follow_up_text(watch_name: str, items: list, now: float) -> str:
+    """The one follow-up to an unanswered question: short, and the last time it is raised."""
+    n = len(items)
+    return (f"{watch_name}\n\nOne more on the older listings {_site(items)} shows late: "
+            f"there {'are' if n != 1 else 'is'} {n} waiting now, listed {_span(items, now)} ago. "
+            "Want them? I won't ask again.")
+
+
 def roundup_text(watch_name: str, items: list, limit_words: str, now: float,
                  opener: str = "") -> str:
     site = _site(items)
-    head = opener or (f"{watch_name}\n\nOlder finds - {site} only just showed these, so "
-                      f"they're past your {limit_words}:")
+    head = opener or (f"{watch_name}\n\nOlder finds - {site} didn't show these until they "
+                      f"were past your {limit_words}:")
     lines = []
     for p in sorted(items, key=lambda x: _age_now(x, now)):
         bits = [p.get("title") or "Listing"]
         if p.get("price"):
             bits.append(p["price"])
         bits.append(f"listed about {_describe(_age_now(p, now))} ago")
+        if p.get("seen"):
+            bits.append(f"first shown to me at {clock(p['seen'])}")
         lines.append("- " + " - ".join(bits) + (f"\n{p['url']}" if p.get("url") else ""))
     return head + "\n\n" + "\n\n".join(lines)
 
@@ -266,19 +292,25 @@ def deliver(watch, cfg, now: float | None = None) -> str:
             _save(data)
             return ""
         if ans is None:
-            if entry.get("asked_at"):
-                return ""                       # asked once; never again
+            from datetime import datetime
+            if not (_ASK_HOURS[0] <= datetime.fromtimestamp(now).hour < _ASK_HOURS[1]):
+                return ""                       # no questions first thing or late at night
+            asked = float(entry.get("asked_at") or 0)
+            if asked and (entry.get("followed_up_at") or now - asked < _FOLLOW_UP_AFTER_S):
+                return ""                       # asked, and followed up once: never again
             from web_watcher.notify import remember_brief
             tok = remember_brief(name)
             buttons = [[{"text": "Yes, send them", "callback_data": f"{_PREFIX}y:{tok}"},
                         {"text": "No thanks", "callback_data": f"{_PREFIX}n:{tok}"}]]
-            if _send(cfg, owner, question_text(name, items, _limit_words(watch), now), buttons):
-                entry["asked_at"] = now
+            text = (follow_up_text(name, items, now) if asked
+                    else question_text(name, items, _limit_words(watch), now))
+            if _send(cfg, owner, text, buttons):
+                entry["followed_up_at" if asked else "asked_at"] = now
                 entry["owner"] = owner
                 _save(data)
-                log.info("Older finds: asked the owner of %r once whether they want them (%d waiting)",
-                         name, len(items))
-                return "asked"
+                log.info("Older finds: %s the owner of %r whether they want them (%d waiting)",
+                         "followed up with" if asked else "asked", name, len(items))
+                return "followed_up" if asked else "asked"
             return ""
         if now - float(entry.get("last_roundup") or 0) < _ROUNDUP_EVERY_S:
             return ""
@@ -334,6 +366,7 @@ def open_question(chat_id: str, now: float | None = None) -> str:
             continue
         if entry.get("answer") is not None or not entry.get("asked_at"):
             continue
-        if now - float(entry["asked_at"]) <= _QUESTION_OPEN_S and _answer_for(name, entry) is None:
+        last = max(float(entry["asked_at"]), float(entry.get("followed_up_at") or 0))
+        if now - last <= _QUESTION_OPEN_S and _answer_for(name, entry) is None:
             return name
     return ""

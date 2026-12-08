@@ -1848,7 +1848,9 @@ def _drip_unalerted(watch, cfg, db_path, run_ts: str) -> int:
                     _age = freshness.listing_age_minutes(
                         "", r.get("details") or "", r.get("title") or "",
                         read_at=r.get("first_seen") or "")
-                    if _age is None or _age > _limit:      # unknown is not recent
+                    if _age is None or (_age > _limit and not freshness.hour_rounded_edge(
+                            _limit, "", r.get("details") or "", r.get("title") or "",
+                            read_at=r.get("first_seen") or "")):   # unknown is not recent
                         mark_alerted(watch.id or watch.name, r["listing_key"], db_path=db_path)
                         _retired += 1
                     else:
@@ -3393,6 +3395,22 @@ def _watch_radius_miles(watch):
     return None
 
 
+_SITE_SHORT = (("facebook.", "Facebook"), ("craigslist.", "Craigslist"), ("ebay.", "eBay"),
+               ("offerup.", "OfferUp"))
+
+
+def _edge_age_note(age_minutes, url: str = "") -> str:
+    """The words on an alert for an ad the site dates only as "about an hour ago" on a watch
+    that asked for the last hour (freshness.hour_rounded_edge). It is sent, and the person is
+    told why it is not newer: the site did not show it until now."""
+    from web_watcher import freshness
+    said = freshness.describe(age_minutes)
+    said = "an hour" if said == "1 hour" else said
+    host = (url or "").lower()
+    site = next((name for mark, name in _SITE_SHORT if mark in host), "the site")
+    return f"listed about {said} ago; {site} only just started showing it"
+
+
 def _measured_facts(watch, l) -> dict:
     """What can be MEASURED about a listing against its watch: how far it is, how old it is.
 
@@ -3401,7 +3419,7 @@ def _measured_facts(watch, l) -> dict:
     a reason to reject."""
     from web_watcher import cl_geo, freshness
     out = {"miles": None, "radius": _watch_radius_miles(watch), "too_far": False,
-           "age": None, "max_age": None, "too_old": False, "lines": []}
+           "age": None, "max_age": None, "too_old": False, "edge_age": False, "lines": []}
     words = f"{getattr(watch, 'instruction', '') or ''} {getattr(watch, 'judgment_prompt', '') or ''}"
     try:
         anchor = cl_geo.place_from_text(getattr(watch, "instruction", "") or "") \
@@ -3430,7 +3448,13 @@ def _measured_facts(watch, l) -> dict:
             if out["age"] is None:
                 out["lines"].append("LISTED: the page does not say when")
             else:
-                out["too_old"] = out["age"] > out["max_age"]
+                over = out["age"] > out["max_age"]
+                # "About an hour ago" on a 60-minute limit is sent, and says so on the alert.
+                out["edge_age"] = bool(over and freshness.hour_rounded_edge(
+                    out["max_age"], getattr(l, "posted_at", "") or "",
+                    getattr(l, "details", "") or "", l.title or "",
+                    read_at=getattr(l, "_read_at", "") or ""))
+                out["too_old"] = over and not out["edge_age"]
                 out["lines"].append(
                     f"LISTED (measured): {freshness.describe(out['age'])} ago; the limit is "
                     f"{freshness.describe(out['max_age'])} - "
@@ -3644,7 +3668,7 @@ def _alert_new_listings(
             _age = freshness.listing_age_minutes(getattr(l, "posted_at", "") or "",
                                                  getattr(l, "details", "") or "", l.title or "",
                                                  read_at=getattr(l, "_read_at", "") or "")
-            if _age is not None and _age > _max_age:
+            if _age is not None and _age > _max_age and not _m.get("edge_age"):
                 log.info("Not alerting %r - listed %s ago, older than this watch's %s limit",
                          (l.title or "")[:60], freshness.describe(_age),
                          freshness.describe(_max_age))
@@ -3676,7 +3700,12 @@ def _alert_new_listings(
         # Keep the summary RAW here — each notification channel escapes for its own format
         # (email HTML, Telegram HTML). Pre-escaping here caused Telegram to double-escape.
         title, price = _clean_title_price(l)
-        if _m.get("age") is not None:
+        if _m.get("edge_age"):
+            title += f" ({_edge_age_note(_m['age'], l.url)})"
+            log.info("Alerting %r as an edge case - the site says only 'about %s ago', which "
+                     "can still be inside this watch's %s limit", (l.title or "")[:60],
+                     freshness.describe(_m["age"]), freshness.describe(_max_age))
+        elif _m.get("age") is not None:
             title += f" (listed {freshness.describe(_m['age'])} ago)"
         rating = getattr(l, "rating", None)
         why    = _html.unescape(getattr(l, "judge_reason", "") or "")

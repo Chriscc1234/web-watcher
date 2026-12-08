@@ -7,6 +7,7 @@ question, and nothing more: no code compared a date. This module is that compari
   max_age_minutes       the limit a watch's own words ask for ("listed within the last 2 hours")
   listing_age_minutes   a listing's age, from an absolute date or the site's "Listed 7 weeks ago"
   describe              minutes -> "7 weeks" for a log line or a reason
+  hour_rounded_edge     "about an hour ago" on a 60-minute limit: it may still be inside it
 
 The age of a listing that says nothing about when it was posted is None: unknown is never
 treated as old, so a site without dates loses nothing.
@@ -77,6 +78,19 @@ def max_age_minutes(text: str) -> int | None:
     return best
 
 
+def _since_read(read_at: str, now: datetime) -> float:
+    """Minutes since the ad was read; 0 when that is not known."""
+    if not read_at:
+        return 0.0
+    try:
+        rd = datetime.fromisoformat(str(read_at).strip().replace("Z", "+00:00"))
+        if rd.tzinfo is None:
+            rd = rd.replace(tzinfo=timezone.utc)
+        return max(0.0, (now - rd).total_seconds() / 60.0)
+    except Exception:
+        return 0.0
+
+
 def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
                         now: datetime | None = None, read_at: str = "",
                         trust_badge: bool = False) -> float | None:
@@ -94,15 +108,7 @@ def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
             return max(0.0, (now - dt).total_seconds() / 60.0)
         except Exception:
             pass
-    since_read = 0.0
-    if read_at:
-        try:
-            rd = datetime.fromisoformat(str(read_at).strip().replace("Z", "+00:00"))
-            if rd.tzinfo is None:
-                rd = rd.replace(tzinfo=timezone.utc)
-            since_read = max(0.0, (now - rd).total_seconds() / 60.0)
-        except Exception:
-            since_read = 0.0
+    since_read = _since_read(read_at, now)
     blob = f"{title or ''}\n{details or ''}"
     m = _AGO_RE.search(blob)
     if m:
@@ -118,6 +124,32 @@ def listing_age_minutes(posted_at: str = "", details: str = "", title: str = "",
     if trust_badge and _JUST_RE.search(title or ""):
         return since_read
     return None
+
+
+# An ad dated by a rounded hour gets the benefit of the doubt only this soon after it was read.
+_EDGE_WAIT_MIN = 15.0
+
+
+def hour_rounded_edge(limit, posted_at: str = "", details: str = "", title: str = "",
+                      now: datetime | None = None, read_at: str = "") -> bool:
+    """Could an ad the site dates only as "N hours ago" still be inside `limit` minutes?
+
+    Facebook writes "about an hour ago" from the 60th minute to the 119th, so on a 60-minute
+    limit such an ad is anything from a minute over to nearly an hour over, and nothing on the
+    page says which. On 2026-12-08, 15 of them first appeared on a newest-first page that was
+    being checked every five minutes: the site had not shown them any sooner, and dropping
+    them meant the person never heard of them. They are sent with a note instead.
+
+    True when the whole hours named are within the limit ("an hour" on 60 minutes, never
+    "2 hours") and the ad was read in the last quarter of an hour. Callers ask only about a
+    listing whose counted age is already over the limit."""
+    if not limit or posted_at:
+        return False
+    m = _AGO_RE.search(f"{title or ''}\n{details or ''}")
+    if not m or _unit_minutes(m.group(2)) != 60:
+        return False
+    waited = _since_read(read_at, now or datetime.now(timezone.utc))
+    return _count(m.group(1)) * 60 <= limit and waited <= _EDGE_WAIT_MIN
 
 
 def describe(minutes: float) -> str:

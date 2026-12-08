@@ -341,6 +341,76 @@ def test_one_hour_ago_is_over_a_sixty_minute_limit():
     assert age("Listed 2 hours ago in Lynnwood, WA") <= 180 < age("Listed 3 hours ago in X, WA")
 
 
+# ---- "about an hour ago" is sent, and says why it is not newer ------------------------------
+
+def test_an_hour_ago_is_an_edge_case_and_two_hours_is_not():
+    now = datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc)
+    edge = lambda text, limit=60, **kw: freshness.hour_rounded_edge(limit, details=text, now=now, **kw)
+    assert edge("Listed about an hour ago in Lynnwood, WA")
+    assert edge("Listed 1 hour ago in Bellingham, WA")
+    assert not edge("Listed 2 hours ago in Lynnwood, WA")
+    assert not edge("Listed 9 hours ago in Bow, WA")
+    assert not edge("Listed 3 days ago in Bow, WA")
+    assert not edge("Listed 45 minutes ago in Bow, WA")          # not a rounded hour at all
+    assert not edge("Listed about an hour ago", limit=None)      # the watch set no limit
+    # Read a quarter of an hour ago or less: still an edge. Read 40 minutes ago: it is old now.
+    assert edge("Listed about an hour ago", read_at="2026-12-08T17:50:00+00:00")
+    assert not edge("Listed about an hour ago", read_at="2026-12-08T17:20:00+00:00")
+    # A two-hour limit gives "2 hours ago" the same benefit, and "3 hours ago" none.
+    assert edge("Listed 2 hours ago", limit=120) and not edge("Listed 3 hours ago", limit=120)
+    # A real date leaves nothing to round.
+    assert not freshness.hour_rounded_edge(60, posted_at="2026-12-08T16:50:00+00:00",
+                                           details="Listed about an hour ago", now=now)
+
+
+def test_the_measured_facts_call_an_hour_ago_an_edge_not_too_old():
+    hour = _ad("2010 Honda odyssey Lynnwood, WA", "$7,999", "Listed about an hour ago in Lynnwood, WA")
+    two = _ad("2005 Lexus RX 330 Lynnwood, WA", "$6,998", "Listed 2 hours ago in Lynnwood, WA")
+    new = _ad("2008 Ford focus Bellingham, WA", "$1,200", "Listed 12 minutes ago in Bellingham, WA")
+    f = sch._measured_facts(_watch(), hour)
+    assert f["edge_age"] and not f["too_old"]
+    assert any("WITHIN the limit" in line for line in f["lines"] if line.startswith("LISTED"))
+    f = sch._measured_facts(_watch(), two)
+    assert f["too_old"] and not f["edge_age"]
+    f = sch._measured_facts(_watch(), new)
+    assert not f["too_old"] and not f["edge_age"]
+
+
+def test_an_hour_old_ad_is_sent_with_a_note_and_a_two_hour_old_one_is_not(monkeypatch, tmp_path):
+    sent, retired = [], []
+    monkeypatch.setattr(sch, "send_notifications",
+                        lambda payload, *a, **k: sent.append(payload.result.summary))
+    monkeypatch.setattr(sch, "save_seen_listing", lambda name, key, ts, **k: None)
+    monkeypatch.setattr("web_watcher.storage.mark_alerted",
+                        lambda wid, key, db_path=None: retired.append(key))
+    monkeypatch.setattr(sch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sch, "_boundary_vet", lambda *a: (True, "deal 3/5, scam risk low"))
+    monkeypatch.setattr(sch, "_stopped_by_request", lambda w: False)
+    ads = [
+        _ad("2010 Honda odyssey Lynnwood, WA", "$7,999", "Listed about an hour ago in Lynnwood, WA", key="hour"),
+        _ad("2005 Lexus RX 330 Lynnwood, WA", "$6,998", "Listed 2 hours ago in Lynnwood, WA", key="two"),
+        _ad("2008 Ford focus Bellingham, WA", "$1,200", "Listed 12 minutes ago in Bellingham, WA", key="new"),
+    ]
+    for a in ads:
+        a.rating = 4
+        a.url = "https://www.facebook.com/marketplace/item/" + a.key
+    watch = _watch(continuous_max_alerts=8, notify=NS(telegram=True, email=False))
+    n = sch._alert_new_listings(watch, NS(notifications=NS()), ads, "2026-12-08T21:00:00", tmp_path)
+    assert n == 2 and len(sent) == 2
+    hour = [s for s in sent if "Honda odyssey" in s][0]
+    assert "(listed about an hour ago; Facebook only just started showing it)" in hour
+    assert "(listed 12 minutes ago)" in [s for s in sent if "Ford focus" in s][0]
+    assert not any("Lexus" in s for s in sent) and "two" in retired
+
+
+def test_the_note_names_the_site_and_the_hours():
+    assert sch._edge_age_note(64, "https://www.facebook.com/marketplace/item/1") == \
+        "listed about an hour ago; Facebook only just started showing it"
+    assert sch._edge_age_note(125, "https://offerup.com/item/1") == \
+        "listed about 2 hours ago; OfferUp only just started showing it"
+    assert sch._edge_age_note(61, "") == "listed about an hour ago; the site only just started showing it"
+
+
 # ---- about every five minutes ---------------------------------------------------------------
 
 def test_a_watch_where_minutes_matter_is_checked_about_as_often_as_it_asked():

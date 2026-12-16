@@ -3553,16 +3553,30 @@ _SITE_SHORT = (("facebook.", "Facebook"), ("craigslist.", "Craigslist"), ("ebay.
                ("offerup.", "OfferUp"))
 
 
-def _edge_age_note(age_minutes, url: str = "") -> str:
+def _edge_age_note(age_minutes, url: str = "", steady: bool = True) -> str:
     """The words on an alert for an ad the site dates only as "about an hour ago" on a watch
     that asked for the last hour (freshness.hour_rounded_edge). It is sent, and the person is
-    told why it is not newer: the site did not show it until now."""
+    told why it is not newer: the site did not show it until now.
+
+    That reason is only true while the watch has been checking steadily (steady). On the first
+    checks after a restart - the first one on 2026-12-15 came after four days down - the ad is
+    an hour old because nobody was looking, and the alert says only how old it is."""
     from web_watcher import freshness
     said = freshness.describe(age_minutes)
     said = "an hour" if said == "1 hour" else said
+    if not steady:
+        return f"listed about {said} ago"
     host = (url or "").lower()
     site = next((name for mark, name in _SITE_SHORT if mark in host), "the site")
     return f"listed about {said} ago; {site} only just started showing it"
+
+
+def _watching_steadily(watch) -> bool:
+    try:
+        from web_watcher import older_finds
+        return older_finds.watching_steadily(getattr(watch, "name", "") or "")
+    except Exception:
+        return False
 
 
 _SPOTTED_NOTE_MIN = 10.0
@@ -3880,7 +3894,8 @@ def _alert_new_listings(
         title, price = _clean_title_price(l)
         _spotted = _spotted_note(l)
         if _m.get("edge_age"):
-            title += f" ({_edge_age_note(_m['age'], l.url)}{'; ' + _spotted if _spotted else ''})"
+            title += (f" ({_edge_age_note(_m['age'], l.url, _watching_steadily(watch))}"
+                      f"{'; ' + _spotted if _spotted else ''})")
             log.info("Alerting %r as an edge case - the site says only 'about %s ago', which "
                      "can still be inside this watch's %s limit", (l.title or "")[:60],
                      freshness.describe(_m["age"]), freshness.describe(_max_age))

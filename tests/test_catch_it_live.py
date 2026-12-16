@@ -413,12 +413,34 @@ def test_an_hour_old_ad_is_sent_with_a_note_and_a_two_hour_old_one_is_not(monkey
         a.rating = 4
         a.url = "https://www.facebook.com/marketplace/item/" + a.key
     watch = _watch(continuous_max_alerts=8, notify=NS(telegram=True, email=False))
+    monkeypatch.setattr(sch, "_watching_steadily", lambda w: True)   # checking for a while
     n = sch._alert_new_listings(watch, NS(notifications=NS()), ads, "2026-12-08T21:00:00", tmp_path)
     assert n == 2 and len(sent) == 2
     hour = [s for s in sent if "Honda odyssey" in s][0]
     assert "(listed about an hour ago; Facebook only just started showing it)" in hour
     assert "(listed 12 minutes ago)" in [s for s in sent if "Ford focus" in s][0]
     assert not any("Lexus" in s for s in sent) and "two" in retired
+
+
+def test_right_after_a_restart_the_note_does_not_blame_the_site(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(sch, "send_notifications",
+                        lambda payload, *a, **k: sent.append(payload.result.summary))
+    monkeypatch.setattr(sch, "save_seen_listing", lambda name, key, ts, **k: None)
+    monkeypatch.setattr("web_watcher.storage.mark_alerted", lambda *a, **k: None)
+    monkeypatch.setattr(sch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sch, "_boundary_vet", lambda *a: (True, "deal 3/5, scam risk low"))
+    monkeypatch.setattr(sch, "_stopped_by_request", lambda w: False)
+    monkeypatch.setattr(sch, "_watching_steadily", lambda w: False)  # first check after a restart
+    ad = _ad("2005 Honda odyssey Touring Minivan 4D Everett, WA", "$6,000",
+             "Listed about an hour ago in Everett, WA", key="hour")
+    ad.rating = 4
+    watch = _watch(continuous_max_alerts=8, notify=NS(telegram=True, email=False))
+    assert sch._alert_new_listings(watch, NS(notifications=NS()), [ad], "2026-12-15T21:00:00",
+                                   tmp_path) == 1
+    assert "(listed about an hour ago)" in sent[0] and "only just started" not in sent[0]
+    assert sch._edge_age_note(64, "https://www.facebook.com/marketplace/item/1", steady=False) == \
+        "listed about an hour ago"
 
 
 def test_the_note_names_the_site_and_the_hours():

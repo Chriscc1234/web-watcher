@@ -178,7 +178,7 @@ class Orchestrator:
     def _loop(self) -> None:
         from web_watcher.scheduler import (
             _open_continuous_browser, _close_continuous_browser,
-            _run_continuous_sweep, _run_agent_continuous_sweep, _save_error,
+            _run_continuous_sweep, _run_agent_continuous_sweep, _save_error, _SweepWatchdog,
         )
         from web_watcher.config import load
         from web_watcher.storage import count_matches
@@ -244,10 +244,15 @@ class Orchestrator:
                 st["last_started"] = time.monotonic()
 
                 try:
-                    if topic.autonomous:
-                        _run_agent_continuous_sweep(topic, cfg, self._db_path, sweep_index, page, self._stop)
-                    else:
-                        _run_continuous_sweep(topic, cfg, self._db_path, sweep_index, page, self._stop)
+                    # A time limit on the check: a frozen browser call once silenced a watch
+                    # for 29 hours (see scheduler._SweepWatchdog).
+                    with _SweepWatchdog(session, topic.name, cfg) as _wd:
+                        if topic.autonomous:
+                            _run_agent_continuous_sweep(topic, cfg, self._db_path, sweep_index, page, self._stop)
+                        else:
+                            _run_continuous_sweep(topic, cfg, self._db_path, sweep_index, page, self._stop)
+                    if _wd.fired:
+                        session, page = _close_continuous_browser(session), None
                 except Exception as exc:
                     log.error("Orchestrator sweep error for %r: %s", topic.name, exc, exc_info=True)
                     _save_error(topic.name, datetime.now(timezone.utc).isoformat(),

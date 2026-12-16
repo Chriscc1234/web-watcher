@@ -1389,7 +1389,15 @@ class TelegramBridge:
                 continue                                        # this person turned check-ins off
             last = self._owner_last_activity(owner, owned)
             if now - last < every:
-                continue                                        # recently in touch — stay quiet
+                continue                                        # recently in touch - stay quiet
+            # Not at night: one went to a guest at 00:11. And never "still on watch" about a
+            # watch that is not checking: two went out while a frozen check had stopped it.
+            if not _checkin_hours_now(now):
+                continue
+            if not _watching_lately(owned, now):
+                log.info("Telegram: no check-in for %s - none of their watches has checked in "
+                         "the last hour", owner)
+                continue
             self._send(_heartbeat_message(owned, now - last), owner)
             self._heartbeat_sent[owner] = now
             log.info("Telegram: sent a proactive check-in to %s", owner)
@@ -1670,6 +1678,32 @@ def _parse_iso(s) -> float:
         return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
     except Exception:
         return 0.0
+
+
+_CHECKIN_HOURS = (9, 20)           # local hours a check-in may go out
+_WATCHING_WITHIN_S = 3600          # a continuous watch that checked this recently is watching
+
+
+def _checkin_hours_now(now: float) -> bool:
+    from datetime import datetime
+    return _CHECKIN_HOURS[0] <= datetime.fromtimestamp(now).hour < _CHECKIN_HOURS[1]
+
+
+def _watching_lately(owned: list, now: float) -> bool:
+    """Is at least one of these watches really checking? A continuous watch must have run in
+    the last hour; a scheduled one counts as watching (its interval can be long)."""
+    from datetime import datetime
+    for w in owned:
+        if str(w.get("mode") or "") != "continuous":
+            return True
+        ts = str(((w.get("last_run") or {}).get("run_timestamp")) or "")
+        try:
+            when = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            continue
+        if now - when <= _WATCHING_WITHIN_S:
+            return True
+    return False
 
 
 def _heartbeat_message(owned: list, quiet_s: float) -> str:

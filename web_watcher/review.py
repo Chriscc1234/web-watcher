@@ -419,6 +419,10 @@ def review_chats(cfg=None, since: Optional[float] = None, model: str = "",
     started = time.time()
     if not turns:
         say("nothing new to review")
+        # Stamp the run. Without this the schedule never saw it as done and started it again
+        # every five minutes for as long as nobody chatted (58 runs in one day, 2026-12-12).
+        if since is None and advance_watermark:
+            set_watermark(since_ts, data_dir)
         report = _report(started, model or "", since_ts, [], [], threads, note="No new messages since the last review.")
         save_report(report, data_dir)
         return report

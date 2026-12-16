@@ -566,27 +566,30 @@ def _execute_continuous_watch(
                 # open categories) and we harvest listings as it goes; otherwise the fast
                 # scraper sweep. Both share the persistent page and the alert pipeline.
                 # force_agent is the runtime escalation when the scraper proved blind.
-                if watch.autonomous or force_agent:
-                    _run_agent_continuous_sweep(watch, cfg, db_path, sweep_index, page, stop_event)
-                else:
-                    harvested = _run_continuous_sweep(watch, cfg, db_path, sweep_index, page, stop_event)
-                    # A run of clean-but-empty sweeps (−1 = couldn't run, ignored) means the
-                    # scraper is blind to this site → escalate it to the agent.
-                    zero_streak, escalate = _update_blind_streak(harvested or 0, zero_streak)
-                    if escalate and not force_agent:
-                        force_agent = True
-                        msg = (f"scraper saw 0 listings {zero_streak}x in a row — this site "
-                               "likely renders listings with JavaScript; switching to the AI "
-                               "agent for this watch")
-                        log.warning("Continuous watch %r: %s", watch_name, msg)
-                        try:
-                            from web_watcher import issues
-                            issues.record_issue("blind_escalation", watch_name, msg)
-                        except Exception:
-                            pass
-                        save_run(RunRecord(watch_name, datetime.now(timezone.utc).isoformat(),
-                                           found=False, summary=f"auto-switched to AI agent ({msg})",
-                                           perception_mode_used="continuous"), db_path)
+                with _SweepWatchdog(session, watch_name, cfg) as _wd:
+                    if watch.autonomous or force_agent:
+                        _run_agent_continuous_sweep(watch, cfg, db_path, sweep_index, page, stop_event)
+                    else:
+                        harvested = _run_continuous_sweep(watch, cfg, db_path, sweep_index, page, stop_event)
+                        # A run of clean-but-empty sweeps (−1 = couldn't run, ignored) means the
+                        # scraper is blind to this site → escalate it to the agent.
+                        zero_streak, escalate = _update_blind_streak(harvested or 0, zero_streak)
+                        if escalate and not force_agent:
+                            force_agent = True
+                            msg = (f"scraper saw 0 listings {zero_streak}x in a row — this site "
+                                   "likely renders listings with JavaScript; switching to the AI "
+                                   "agent for this watch")
+                            log.warning("Continuous watch %r: %s", watch_name, msg)
+                            try:
+                                from web_watcher import issues
+                                issues.record_issue("blind_escalation", watch_name, msg)
+                            except Exception:
+                                pass
+                            save_run(RunRecord(watch_name, datetime.now(timezone.utc).isoformat(),
+                                               found=False, summary=f"auto-switched to AI agent ({msg})",
+                                               perception_mode_used="continuous"), db_path)
+                if _wd.fired:                       # its browser was closed under it
+                    session, page = _close_continuous_browser(session), None
                 idle = _jittered_idle(watch.continuous_idle_seconds)
             except Exception as exc:
                 log.error("Continuous sweep error for %r: %s", watch_name, exc, exc_info=True)
@@ -638,6 +641,101 @@ def _watch_geolocation(watch: Watch):
         return None
 
 
+_SWEEP_LIMIT_S = 25 * 60       # a check still running after this is taken to be frozen
+_SWEEP_GIVE_UP_S = 5 * 60      # ...and if closing its browser does not free it, say so
+
+
+def _chrome_pids() -> set:
+    """Process ids of the browsers this app has started (children of this process)."""
+    try:
+        import os
+        import psutil
+        me = psutil.Process(os.getpid())
+        return {p.pid for p in me.children(recursive=True)
+                if "chrom" in (p.name() or "").lower() or "headless_shell" in (p.name() or "")}
+    except Exception:
+        return set()
+
+
+def _kill_pids(pids) -> int:
+    """Kill these browser processes and everything under them. Returns how many went."""
+    try:
+        import psutil
+    except Exception:
+        return 0
+    procs = []
+    for pid in pids or ():
+        try:
+            p = psutil.Process(pid)
+            procs += [p] + p.children(recursive=True)
+        except Exception:
+            pass
+    n = 0
+    for p in procs:
+        try:
+            p.kill()
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+class _SweepWatchdog:
+    """A time limit on one check.
+
+    On 2026-12-12 at 00:29 a Facebook check froze partway through scrolling: a browser call
+    never returned, nothing raised, and the watch sat silent for 29 hours while the app looked
+    healthy. Now, if a check is still running after _SWEEP_LIMIT_S, its browser processes are
+    killed from outside. The stuck browser call then fails, the check ends with an error, and
+    the loop opens a fresh browser for the next one. If even that does not free it within
+    _SWEEP_GIVE_UP_S, the admin is told the app needs a restart."""
+
+    def __init__(self, session, watch_name: str, cfg=None, limit_s: float | None = None,
+                 give_up_s: float | None = None):
+        self.session, self.watch_name, self.cfg = session, watch_name, cfg
+        self.limit_s = _SWEEP_LIMIT_S if limit_s is None else limit_s
+        self.give_up_s = _SWEEP_GIVE_UP_S if give_up_s is None else give_up_s
+        self.fired = False
+        self._done = threading.Event()
+
+    def __enter__(self):
+        threading.Thread(target=self._watch, daemon=True,
+                         name=f"sweep-watchdog-{self.watch_name[:30]}").start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        return False
+
+    def _watch(self) -> None:
+        if self._done.wait(self.limit_s):
+            return
+        self.fired = True
+        pids = set(getattr(self.session, "_ww_pids", None) or ())
+        killed = _kill_pids(pids) if pids else 0
+        log.error("Continuous check for %r has run %d minutes - its browser looks frozen. "
+                  "Closed it (%d process(es)) so the next check opens a fresh one.",
+                  self.watch_name, round(self.limit_s / 60), killed)
+        try:
+            from web_watcher import issues
+            issues.record_issue("frozen_check", self.watch_name,
+                                f"check ran {round(self.limit_s / 60)} min; browser closed ({killed})")
+        except Exception:
+            pass
+        if self._done.wait(self.give_up_s):
+            return
+        log.critical("Continuous check for %r is still stuck after its browser was closed - "
+                     "the app needs a restart", self.watch_name)
+        try:
+            from web_watcher.notify import send_plain_telegram
+            if self.cfg is not None:
+                send_plain_telegram(f"Web Watcher: the check for '{self.watch_name}' is stuck, "
+                                    "and closing its browser did not free it. It needs a "
+                                    "restart.", self.cfg.notifications)
+        except Exception as exc:
+            log.debug("stuck-check notice failed: %s", exc)
+
+
 def _open_continuous_browser(old: Optional["BrowserSession"], watch: Watch, cfg: AppConfig):
     """
     Open a fresh persistent browser session + page for the continuous loop, closing
@@ -665,7 +763,9 @@ def _open_continuous_browser(old: Optional["BrowserSession"], watch: Watch, cfg:
         geolocation = _watch_geolocation(watch),
         record_video_dir = rec_dir,
     )
+    before = _chrome_pids()
     session.__enter__()
+    session._ww_pids = _chrome_pids() - before      # what _SweepWatchdog closes if it freezes
     # A PERSISTENT context opens with its own about:blank page. Calling new_page() here added a
     # SECOND tab beside it, so every login-profile sweep ran with a stray blank tab sitting next
     # to the real one — visible to the user, and it shows up as a 0-byte .webm in the recordings

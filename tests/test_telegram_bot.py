@@ -745,6 +745,8 @@ def test_heartbeat_fires_when_quiet_and_offers_help(monkeypatch):
                                   "stats": {"last_match_at": None}}])
     monkeypatch.setattr(b, "_owner_last_chat_ts", lambda owner: 0.0)
     b._start_ts = 0.0                                  # old enough that we're overdue
+    import web_watcher.telegram_bot as _tb             # a daytime hour (check-ins skip the night)
+    monkeypatch.setattr(_tb, "_checkin_hours_now", lambda now: True)
     b._run_heartbeats(now=_HEARTBEAT_EVERY_S + 10)
     assert sent and sent[0][0] == "111"
     assert "broaden" in sent[0][1].lower() or "vet" in sent[0][1].lower()

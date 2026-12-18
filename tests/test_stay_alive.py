@@ -33,6 +33,19 @@ def test_a_normal_check_is_left_alone(monkeypatch):
     assert not wd.fired and killed == []
 
 
+def test_waiting_for_the_graphics_card_does_not_count(monkeypatch):
+    killed = []
+    monkeypatch.setattr(sch, "_kill_pids", lambda pids: killed.append(pids) or 0)
+    with sch._SweepWatchdog(NS(_ww_pids={1}), "w", None, limit_s=0.3) as wd:
+        with sch._excused_wait():
+            time.sleep(0.6)                   # another program holds the card
+        time.sleep(0.05)                      # then the check itself is quick
+    time.sleep(0.4)
+    assert not wd.fired and killed == []
+    with sch._excused_wait():                 # outside a check it does nothing
+        pass
+
+
 def test_still_stuck_after_closing_tells_the_admin(monkeypatch):
     told = []
     monkeypatch.setattr(sch, "_kill_pids", lambda pids: 0)

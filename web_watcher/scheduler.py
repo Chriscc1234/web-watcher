@@ -688,7 +688,11 @@ class _SweepWatchdog:
     healthy. Now, if a check is still running after _SWEEP_LIMIT_S, its browser processes are
     killed from outside. The stuck browser call then fails, the check ends with an error, and
     the loop opens a fresh browser for the next one. If even that does not free it within
-    _SWEEP_GIVE_UP_S, the admin is told the app needs a restart."""
+    _SWEEP_GIVE_UP_S, the admin is told the app needs a restart.
+
+    Time the check spends standing aside for another program on the graphics card
+    (_excused_wait) is not counted: that wait alone can be 10 minutes for another model and 20
+    for a game or Whisper, and a healthy check must not be killed for it."""
 
     def __init__(self, session, watch_name: str, cfg=None, limit_s: float | None = None,
                  give_up_s: float | None = None):
@@ -697,19 +701,34 @@ class _SweepWatchdog:
         self.give_up_s = _SWEEP_GIVE_UP_S if give_up_s is None else give_up_s
         self.fired = False
         self._done = threading.Event()
+        self._excused = 0.0
+        self._paused_at = None
 
     def __enter__(self):
+        self._start = time.monotonic()
+        self._outer = getattr(_WATCHDOG_LOCAL, "current", None)
+        _WATCHDOG_LOCAL.current = self
         threading.Thread(target=self._watch, daemon=True,
                          name=f"sweep-watchdog-{self.watch_name[:30]}").start()
         return self
 
     def __exit__(self, *exc):
         self._done.set()
+        _WATCHDOG_LOCAL.current = self._outer
         return False
 
+    def _remaining(self) -> float:
+        now = time.monotonic()
+        paused = (now - self._paused_at) if self._paused_at is not None else 0.0
+        return self._start + self.limit_s + self._excused + paused - now
+
     def _watch(self) -> None:
-        if self._done.wait(self.limit_s):
-            return
+        while True:
+            left = self._remaining()
+            if left <= 0:
+                break
+            if self._done.wait(min(left, 30.0)):
+                return
         self.fired = True
         pids = set(getattr(self.session, "_ww_pids", None) or ())
         killed = _kill_pids(pids) if pids else 0
@@ -734,6 +753,27 @@ class _SweepWatchdog:
                                     "restart.", self.cfg.notifications)
         except Exception as exc:
             log.debug("stuck-check notice failed: %s", exc)
+
+
+_WATCHDOG_LOCAL = threading.local()
+
+
+import contextlib as _contextlib  # noqa: E402
+
+
+@_contextlib.contextmanager
+def _excused_wait():
+    """Time inside this block is not counted against the running check's limit."""
+    wd = getattr(_WATCHDOG_LOCAL, "current", None)
+    if wd is None:
+        yield
+        return
+    wd._paused_at = time.monotonic()
+    try:
+        yield
+    finally:
+        wd._excused += time.monotonic() - wd._paused_at
+        wd._paused_at = None
 
 
 def _open_continuous_browser(old: Optional["BrowserSession"], watch: Watch, cfg: AppConfig):
@@ -904,8 +944,9 @@ def _yield_gpu_to_others(watch, cfg, stop_event=None) -> None:
         return                                   # tests must not poll a real Ollama
     try:
         from web_watcher import llm
-        llm.yield_gpu(llm.own_local_models(cfg), stop_event,
-                      what=f"next check of {watch.name!r}")
+        with _excused_wait():                    # not part of the check's time limit
+            llm.yield_gpu(llm.own_local_models(cfg), stop_event,
+                          what=f"next check of {watch.name!r}")
     except Exception as exc:
         log.debug("gpu courtesy check skipped: %s", exc)
 
